@@ -149,8 +149,6 @@ ensure_packages() {
             apt_ready=y
         fi
         printf 'Checking dependencies: %s\n' "${pending[*]}"
-        # Keep new build tools through this transaction only. APT can then
-        # remove them on cleanup, including after an interrupted build.
         if [[ $mode == temporary ]]; then
             options+=(--mark-auto)
             for pkg in "${pending[@]}"; do options+=(-o "APT::NeverAutoRemove::=^$pkg$"); done
@@ -376,7 +374,6 @@ if [[ $resume == y && -d $state_dir/ufw-before ]]; then
     restore_ufw || die 'Cannot restore the unconfirmed firewall.'
 fi
 check_resources
-# Small VPSs often mount /tmp in RAM. Prefer disk for the build.
 for tmpbase in /var/tmp /tmp; do
     [[ -d $tmpbase ]] || continue
     if [[ $resume == n || $retry_upstream == y ]]; then
@@ -542,8 +539,6 @@ if [[ $ufw_mode != none ]]; then
         ensure_packages ufw
         require_commands ufw
         grep -Eq '^IPV6=yes$' /etc/default/ufw || die 'UFW IPv6 support is not enabled.'
-        # Keep the original rules across a power loss. Do not boot into
-        # the new policy until a second SSH connection is confirmed.
         [[ ! -e $state_dir/ufw-before ]] || die 'An earlier UFW backup needs inspection.'
         backup=$(mktemp -d "$state_dir/ufw.XXXXXXXX")
         cp -a /etc/ufw "$backup/ufw"
@@ -732,7 +727,6 @@ fi
 if [[ $ban == y ]]; then
     existing_jail=n
     jail=/etc/fail2ban/jail.d/90-tg-web-guard.local
-    # Package installation can start a default jail before we write ours.
     if [[ ! -e $state_dir/pending-jail ]] && command -v fail2ban-client >/dev/null && fail2ban-client status sshd >/dev/null 2>&1; then
         existing_jail=y
     elif [[ ! -e $jail ]]; then
@@ -820,7 +814,6 @@ APT
     printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' | write_config /etc/apt/apt.conf.d/90-tg-web-guard-periodic
 fi
 
-# APT selects obsolete kernels. Keep the running release and boot metapackages.
 protected_package() {
     local kernel=$2
     [[ ${checked_packages[$1]:-} != keep ]] || return 0
