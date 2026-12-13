@@ -564,7 +564,7 @@ patches = [
     (
         "install.sh",
         "install -m 0755 \"$caddy_directory/caddy\" /usr/local/bin/caddy",
-        "install -m 0755 \"$caddy_directory/caddy\" /usr/local/bin/caddy\ntest \"$( /usr/local/bin/caddy version | awk '{print $1}' )\" = \"v${caddy_version}\"\nACME_EMAIL=\"$email\" TPROXY_HOSTNAME=\"$hostname\" TPROXY_SITE_ROOT=/srv/tproxy-site /usr/local/bin/caddy adapt --config \"$repository/deploy/Caddyfile\" --adapter caddyfile >/dev/null",
+        "test \"$(\"$caddy_directory/caddy\" version | awk '{print $1}')\" = \"v${caddy_version}\"\nACME_EMAIL=\"$email\" TPROXY_HOSTNAME=\"$hostname\" TPROXY_SITE_ROOT=/srv/tproxy-site \"$caddy_directory/caddy\" adapt --config \"$repository/deploy/Caddyfile\" --adapter caddyfile >/dev/null\ninstall -m 0755 \"$caddy_directory/caddy\" /usr/local/bin/caddy",
     ),
     (
         "install.sh",
@@ -586,6 +586,16 @@ patches = [
         "(cd \"$repository\" && \"$go_binary\" test ./...)",
         "test \"$(\"$go_binary\" env GOVERSION)\" = \"go${go_version}\"\n(cd \"$repository\" && \"$go_binary\" test ./...)",
     ),
+    (
+        "install.sh",
+        "\tif [[ -e \"/opt/go${go_version}\" ]]; then\n\t\trm -rf \"$go_directory/go\"\n\telse\n\t\tmv \"$go_directory/go\" \"/opt/go${go_version}\"\n\tfi",
+        "\tmv \"$go_directory/go\" \"$TG_WEB_GUARD_GO_DIR\"",
+    ),
+    (
+        "install.sh",
+        "\tgo_binary=\"/opt/go${go_version}/bin/go\"",
+        "\tgo_binary=\"$TG_WEB_GUARD_GO_DIR/bin/go\"",
+    ),
 ]
 for name, old, new in patches:
     path = root / name
@@ -605,7 +615,7 @@ if [[ $retry_upstream == y && -f /srv/tproxy-site/index.html ]]; then
     install -m 0644 /srv/tproxy-site/index.html "$work/site/index.html"
 fi
 printf 'Installing WEB Proxy (this may take a few minutes)...\n'
-if ! printf '%s\n' "$secret" | env GOTOOLCHAIN=local GOCACHE="$work/go-cache" GOMODCACHE="$work/go-modcache" GOPATH="$work/go-path" bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
+if ! printf '%s\n' "$secret" | env GOTOOLCHAIN=local TG_WEB_GUARD_GO_DIR="$work/go-toolchain" GOCACHE="$work/go-cache" GOMODCACHE="$work/go-modcache" GOPATH="$work/go-path" bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
     sed -f <(printf 's/%s/[REDACTED]/g\n' "$secret") "$work/upstream.log" >>"$log"
     die 'Upstream installation failed. Inspect the diagnostic log and retry with --resume.'
 fi
