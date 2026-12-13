@@ -30,7 +30,6 @@ The installer prints a private Telegram proxy link after local checks pass.
 - Public landing page from `index.html`
 - Optional UFW, ping blocking, Fail2Ban, SSH hardening and security updates
 
-## Notes
 
 Uses a pinned revision of [tproxy-server](https://github.com/telegramdesktop/tproxy-server).
 Requires a WEB Proxy-compatible Telegram client; the public link handler may not yet be supported.
