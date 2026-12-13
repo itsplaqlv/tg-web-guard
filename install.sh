@@ -30,7 +30,12 @@ cleanup() {
     fi
     [[ -z $work ]] || rm -rf -- "$work"
     if [[ -n $log ]]; then
-        if ((rc != 0)); then warn "Diagnostic log: $log"; else rm -f -- "$log"; fi
+        if ((rc != 0)); then
+            warn "Diagnostic log: $log"
+            if [[ -f $state ]]; then warn 'A pending installation may be resumed with --resume.'; fi
+        else
+            rm -f -- "$log"
+        fi
     fi
     exit "$rc"
 }
@@ -112,7 +117,7 @@ check_resources() {
 check_dns() {
     local probe public_ip='' reply a_records aaaa_records local_v6
     for probe in https://api.ipify.org https://icanhazip.com; do
-        public_ip=$(curl -4fsS --noproxy '*' --proto '=https' --max-time 10 "$probe" 2>/dev/null) || continue
+        public_ip=$(curl -4fsS --noproxy '*' --proto '=https' --max-time 10 "$probe" 2>/dev/null) || { public_ip=''; continue; }
         [[ $public_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && break
         public_ip=''
     done
@@ -302,6 +307,12 @@ fi
 ensure_packages ca-certificates curl git openssl dnsutils nftables build-essential libssl-dev zlib1g-dev
 require_commands curl git openssl dig nft make gcc tar sha256sum sha512sum
 ok 'Dependencies'
+if [[ $resume == n ]]; then
+    tables=$(nft list tables) || die 'Cannot inspect backend firewall tables.'
+    if grep -Fxq 'table inet tproxy_backend' <<<"$tables"; then
+        die 'Existing tproxy_backend firewall table; inspect it before installation.'
+    fi
+fi
 
 if [[ $ufw_mode != none ]]; then
     if [[ $ufw_mode == new ]]; then
