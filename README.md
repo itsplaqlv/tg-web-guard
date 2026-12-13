@@ -26,6 +26,7 @@ The installer prints a private Telegram proxy link after local checks pass.
 
 ## Features
 
+- Optional system package upgrade before installation
 - WEB Proxy, automatic TLS and service startup
 - Public landing page from `index.html`
 - Optional UFW, ping blocking, Fail2Ban, SSH hardening and security updates
