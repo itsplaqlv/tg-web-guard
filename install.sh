@@ -53,6 +53,7 @@ run() {
 }
 
 apt_ready=n
+required_packages=()
 package_installed() {
     local status
     status=$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) || return 1
@@ -61,6 +62,7 @@ package_installed() {
 ensure_packages() {
     local pkg
     local -a missing=()
+    required_packages+=("$@")
     for pkg in "$@"; do
         if ! package_installed "$pkg"; then missing+=("$pkg"); fi
     done
@@ -109,12 +111,13 @@ field 'Domain'; domain=${REPLY,,}
 [[ ${#domain} -le 253 && $domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die 'Enter a lowercase DNS hostname without https:// or a path.'
 field 'ACME email'; email=$REPLY
 [[ $email =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die 'Enter a valid contact email.'
-firewall=n; ping=n; ban=n; ssh=n; updates=n; upgrade=n
+firewall=n; ping=n; ban=n; ssh=n; updates=n; upgrade=n; tidy=n
 if ask 'Update system packages' y; then upgrade=y; fi
 if ask 'Configure firewall' y; then firewall=y; if ask 'Block ping requests' n; then ping=y; fi; fi
 if ask 'Enable Fail2Ban' y; then ban=y; fi
 if ask 'Enable SSH hardening' n; then ssh=y; fi
 if ask 'Enable security updates' y; then updates=y; fi
+if ask 'Clean up system after installation' y; then tidy=y; fi
 
 if [[ $upgrade == y ]]; then
     warn 'System updates may restart existing services. No automatic reboot will be requested.'
@@ -330,6 +333,45 @@ APT
     fi
     run systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
     ok 'Security updates'
+fi
+
+if [[ $tidy == y ]]; then
+    printf 'Cleaning up system...\n'
+    cleanup_ok=y
+    # Keep packages used by the installer, even when APT marks them as automatic.
+    if apt-get -s autoremove >"$work/autoremove.plan" 2>&1; then
+        protected=n
+        while read -r action pkg _; do
+            [[ $action == Remv || $action == Purg ]] || continue
+            pkg=${pkg%%:*}
+            for required in "${required_packages[@]}" openssh-server systemd bash apt dpkg libc6 libgcc-s1 zlib1g libssl3 libssl3t64; do
+                if [[ $pkg == "$required" ]]; then
+                    warn "Autoremove would remove required package: $pkg. Skipping package removal."
+                    protected=y
+                    break
+                fi
+            done
+        done <"$work/autoremove.plan"
+        if [[ $protected == n ]] && grep -Eq '^(Remv|Purg) ' "$work/autoremove.plan"; then
+            # APT displays the actual removal list and asks for confirmation.
+            # Do not purge configuration files or force acceptance.
+            if ! apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false autoremove <&3; then
+                warn 'Package removal cancelled or failed. Continuing with cache cleanup.'
+                cleanup_ok=n
+            fi
+        elif [[ $protected == y ]]; then
+            cleanup_ok=n
+        fi
+    else
+        warn 'Could not check unused packages. Skipping package removal.'
+        cleanup_ok=n
+    fi
+    # clean includes obsolete archives, so autoclean is redundant.
+    if ! apt-get clean >"$work/command.log" 2>&1; then
+        warn 'APT cache cleanup failed.'
+        cleanup_ok=n
+    fi
+    if [[ $cleanup_ok == y ]]; then ok 'System cleanup'; else warn 'System cleanup partially completed.'; fi
 fi
 
 # Check readiness and the actual certificate/site, not just running processes.
