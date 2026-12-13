@@ -18,10 +18,10 @@ A minimal Telegram WEB Proxy installer with optional server hardening.
 Run as root in an interactive SSH terminal. Review the [bootstrap script](bootstrap.sh) and [installer](install.sh) before running:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash
+apt-get update && apt-get install -y curl ca-certificates && \
+curl -fsSL https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh -o /tmp/tg-web-guard-bootstrap.sh && \
+bash /tmp/tg-web-guard-bootstrap.sh
 ```
-
-Requires curl and CA certificates. If missing, run `apt-get update && apt-get install -y curl ca-certificates` first.
 
 Enter your domain and email, select security options, and confirm.
 The installer prints a private Telegram proxy link after local checks pass.
