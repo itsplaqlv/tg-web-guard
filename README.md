@@ -19,8 +19,7 @@ Run as root in an interactive SSH terminal. Review the [bootstrap script](bootst
 
 ```bash
 apt-get update && apt-get install -y curl ca-certificates && \
-curl -fsSL https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh -o /tmp/tg-web-guard-bootstrap.sh && \
-bash /tmp/tg-web-guard-bootstrap.sh
+bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash'
 ```
 
 Enter your domain and email, select security options, and confirm.
