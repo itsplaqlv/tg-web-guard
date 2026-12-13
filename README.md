@@ -2,7 +2,7 @@
 
 A minimal Telegram WEB Proxy installer with optional server hardening.
 
-**Status:** Tested on Debian 13 (live VPS). Installation, proxy connectivity and service startup after reboot verified. Other supported OS versions and long-term stability are not yet verified.
+**Status:** Tested on Debian 13 and Ubuntu 26.04 LTS (live VPS). Installation and proxy connectivity verified on both; service startup after reboot verified on Debian 13. Other OS versions and long-term stability are not yet verified.
 
 ## Requirements
 
@@ -16,12 +16,13 @@ A minimal Telegram WEB Proxy installer with optional server hardening.
 
 ## Installation
 
-Run as root in an interactive SSH terminal. Public repository access is required. Review the [bootstrap script](bootstrap.sh) and [installer](install.sh) before running:
+Run as root in an interactive SSH terminal. Review the [bootstrap script](bootstrap.sh) and [installer](install.sh) before running:
 
 ```bash
-apt-get -o APT::Update::Error-Mode=any update && apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove curl ca-certificates tar gzip util-linux && \
-bash -o pipefail -c 'curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash'
+bash -o pipefail -c 'curl -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash'
 ```
+
+If curl is missing or HTTPS certificates are unavailable, first run `apt-get update && apt-get install -y --no-remove curl ca-certificates`.
 
 Enter your domain and email, select security options, and confirm.
 If a new UFW firewall is enabled, confirm access from a second SSH session.
@@ -30,7 +31,7 @@ The installer prints a private Telegram proxy link after local checks pass. Test
 If an installation fails after a pending state is saved, resume with:
 
 ```bash
-bash -o pipefail -c 'curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash -s -- --resume'
+bash -o pipefail -c 'curl -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash -s -- --resume'
 ```
 
 The original domain and secret are retained. Conflicting or damaged configurations may still require manual repair. Diagnostic logs are saved under `/var/log/tg-web-guard/`.
@@ -58,7 +59,7 @@ Your proxy link remains unchanged.
 - System preflight, DNS verification and retry
 - Automatic installation and updates of required APT packages
 - Optional system package upgrade without package removals
-- Optional APT cleanup with guarded, user-confirmed removal of unused packages; shell history and system logs are preserved
+- Optional automatic APT cleanup after package-removal checks; shell history and system logs are preserved
 - WEB Proxy, automatic TLS and service startup
 - Public landing page from `index.html`
 - Optional UFW, network hardening on dedicated hosts, ping blocking, Fail2Ban, SSH hardening and security updates
