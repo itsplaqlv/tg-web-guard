@@ -10,11 +10,12 @@ bootstrap() (
         printf '[ERROR] An interactive systemd host is required.\n' >&2
         exit 1
     fi
+    [[ $# -eq 0 || ( $# -eq 1 && $1 == --resume ) ]] || { printf '[ERROR] Invalid argument.\n' >&2; exit 1; }
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
-    if ! curl -fsSL --proto '=https' --proto-redir '=https' \
+    if ! curl -fsSL --connect-timeout 15 --max-time 180 --retry 2 --proto '=https' --proto-redir '=https' \
         https://github.com/itsplaqlv/tg-web-guard/archive/refs/heads/main.tar.gz \
         -o "$work/source.tar.gz"; then
         printf '[ERROR] Could not download TG WEB GUARD.\n' >&2
@@ -26,6 +27,6 @@ bootstrap() (
         printf '[ERROR] Installation files are missing.\n' >&2
         exit 1
     fi
-    bash "$source_dir/install.sh" </dev/tty
+    bash "$source_dir/install.sh" "$@" </dev/tty
 )
-bootstrap
+bootstrap "$@"
