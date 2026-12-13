@@ -71,14 +71,22 @@ field() {
 }
 active() { systemctl is-active --quiet "$1"; }
 run() {
+    local attempt=1
     if [[ $1 == apt-get ]]; then
         shift
         set -- apt-get -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3 "$@"
     fi
-    if ! "$@" >"$work/command.log" 2>&1; then
+    until "$@" >"$work/command.log" 2>&1; do
+        if [[ $1 == apt-get && $attempt -lt 7 ]] &&
+            grep -Eq 'Could not get lock /var/lib/apt/lists/lock|Unable to lock directory /var/lib/apt/lists/' "$work/command.log"; then
+            warn 'APT package lists are busy; retrying.'
+            attempt=$((attempt + 1))
+            sleep 5
+            continue
+        fi
         [[ -z $log ]] || cat "$work/command.log" >>"$log"
         die "Command failed: $1. Check the diagnostic log."
-    fi
+    done
 }
 
 apt_ready=n
@@ -548,6 +556,9 @@ if [[ $updates == y ]]; then
 #clear Unattended-Upgrade::Allowed-Origins;
 #clear Unattended-Upgrade::Origins-Pattern;
 Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Remove-Unused-Dependencies "false";
+Unattended-Upgrade::Remove-New-Unused-Dependencies "false";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";
 APT
     if [[ $ID == ubuntu ]]; then
         printf '%s\n' 'Unattended-Upgrade::Allowed-Origins { "${distro_id}:${distro_codename}-security"; };' >>/etc/apt/apt.conf.d/99-tg-web-guard-security
