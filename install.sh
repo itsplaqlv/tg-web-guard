@@ -6,6 +6,8 @@ export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 UPSTREAM=c8adb8b7c6b7fc46c12ae3acb68be9070c26a8e8
 work=''
 ufw_backup=''
+network_applied=n
+network_file=/etc/sysctl.d/91-tg-web-guard-network.conf
 rollback_unit=tg-web-guard-rollback
 log=''
 keep_log=n
@@ -29,11 +31,16 @@ die() {
     exit 1
 }
 restore_ufw() {
+    [[ -d $ufw_backup/ufw && -f $ufw_backup/default-ufw ]] || return 1
+    systemctl stop "$rollback_unit.timer" "$rollback_unit.service" >/dev/null 2>&1 || true
     ufw --force disable >/dev/null 2>&1 || return 1
-    systemctl stop "$rollback_unit.timer" >/dev/null 2>&1 || true
     cp -a "$ufw_backup/ufw/." /etc/ufw/ || return 1
     cp -a "$ufw_backup/default-ufw" /etc/default/ufw || return 1
-    if [[ -f $ufw_backup/enabled ]]; then systemctl enable ufw.service >/dev/null 2>&1 || return 1; fi
+    if [[ -f $ufw_backup/enabled ]]; then
+        systemctl enable ufw.service >/dev/null 2>&1 || return 1
+    else
+        systemctl disable ufw.service >/dev/null 2>&1 || return 1
+    fi
     rm -rf -- "$ufw_backup" || return 1
     ufw_backup=''
     warn 'New firewall disabled; original UFW configuration restored.'
@@ -41,7 +48,7 @@ restore_ufw() {
 cleanup() {
     local rc=$?
     trap - EXIT
-    if [[ -n $ufw_backup ]]; then
+    if [[ -n $ufw_backup && -d $ufw_backup ]]; then
         restore_ufw || warn "UFW rollback failed. Backup preserved at $ufw_backup."
     fi
     [[ -z $work ]] || rm -rf -- "$work"
@@ -60,11 +67,16 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 trap 'die "Installation failed at line $LINENO. Inspect local service logs."' ERR
 ask() {
-    local prompt=$1 default=$2 answer hint='y/N'
+    local prompt=$1 default=$2 answer hint='y/N' deadline=0 remaining
     local -a timeout=()
-    if [[ -n ${3:-} ]]; then timeout=(-t "$3"); fi
+    if [[ -n ${3:-} ]]; then deadline=$((SECONDS + $3)); fi
     [[ $default == y ]] && hint='Y/n'
     while true; do
+        if ((deadline)); then
+            remaining=$((deadline - SECONDS))
+            ((remaining > 0)) || die 'Input timed out.'
+            timeout=(-t "$remaining")
+        fi
         printf '%s? [%s]: ' "$prompt" "$hint"
         read -r -u 3 "${timeout[@]}" answer || die 'Input closed or timed out.'
         case ${answer,,} in
@@ -98,7 +110,7 @@ check_nftables() {
 check_ufw() {
     ufw status | grep '^Status: active$' >/dev/null || die 'Firewall is not active.'
     if ! systemctl is-enabled --quiet ufw.service || ! grep -qi '^ENABLED=yes$' /etc/ufw/ufw.conf; then
-        if [[ $ufw_mode == new ]]; then die 'UFW is not enabled at boot.'; fi
+        if [[ $ufw_mode == new || -d $state_dir/ufw-confirmed ]]; then die 'UFW is not enabled at boot.'; fi
         warn 'Existing UFW is not enabled at boot. Check its configuration.'
     fi
 }
@@ -539,7 +551,7 @@ if [[ $ufw_mode != none ]]; then
         ensure_packages ufw
         require_commands ufw
         grep -Eq '^IPV6=yes$' /etc/default/ufw || die 'UFW IPv6 support is not enabled.'
-        [[ ! -e $state_dir/ufw-before ]] || die 'An earlier UFW backup needs inspection.'
+        [[ ! -e $state_dir/ufw-before && ! -e $state_dir/ufw-confirmed ]] || die 'An earlier UFW backup needs inspection.'
         backup=$(mktemp -d "$state_dir/ufw.XXXXXXXX")
         cp -a /etc/ufw "$backup/ufw"
         cp -a /etc/default/ufw "$backup/default-ufw"
@@ -564,12 +576,12 @@ if [[ $ufw_mode != none ]]; then
         if active "$rollback_unit.service"; then die 'Firewall rollback already started.'; fi
         run systemctl enable ufw.service
         check_ufw
-        rm -rf -- "$ufw_backup"
+        mv -T -- "$ufw_backup" "$state_dir/ufw-confirmed"
         ufw_backup=''
     fi
     ok 'Firewall'
-    if [[ $ufw_mode == new ]]; then
-        network_file=/etc/sysctl.d/91-tg-web-guard-network.conf
+    if [[ $ufw_mode == new || ( $resume == y && -d $state_dir/ufw-confirmed ) ]]; then
+        [[ $(sysctl -n net.ipv4.ip_forward) == 0 && $(sysctl -n net.ipv6.conf.all.forwarding 2>/dev/null || echo 0) == 0 ]] || die 'IP forwarding is active. Inspect network hardening manually.'
         {
             printf '%s\n' 'net.ipv4.tcp_syncookies = 1' \
                 'net.ipv4.conf.all.accept_redirects = 0' \
@@ -586,6 +598,7 @@ if [[ $ufw_mode != none ]]; then
             fi
         } | write_config "$network_file"
         apply_sysctl "$network_file"
+        network_applied=y
         ok 'Network hardening'
     fi
 fi
@@ -829,10 +842,11 @@ protected_package() {
 remove_unused() {
     local pass action pkg name pattern running_kernel
     local -a candidates protected
+    local -A excluded=()
     local -a apt_cmd=(apt-get -o DPkg::Lock::Timeout=120 -o APT::Get::Remove=true -o APT::Get::Assume-No=false -o APT::Get::Purge=false -o APT::Get::AutomaticRemove=false)
     running_kernel=$(uname -r) || return 1
     [[ -n $running_kernel ]] || return 1
-    for pass in 1 2; do
+    for ((pass=1;pass<=8;pass++)); do
         "${apt_cmd[@]}" -s autoremove >"$work/autoremove.plan" 2>&1 || return 1
         candidates=()
         protected=()
@@ -845,7 +859,12 @@ remove_unused() {
             [[ $pkg =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]] || return 1
             name=${pkg%%:*}
             if protected_package "$name" "$running_kernel"; then
+                if [[ -v excluded[$name] ]]; then
+                    warn "APT still selects protected package: $name"
+                    return 1
+                fi
                 protected+=("$name")
+                excluded[$name]=1
                 pattern=${name//+/[+]}; pattern=${pattern//./[.]}
                 apt_cmd+=(-o "APT::NeverAutoRemove::=^$pattern$")
             else
@@ -854,7 +873,7 @@ remove_unused() {
         done <"$work/autoremove.plan"
         if ((${#protected[@]} == 0)); then break; fi
         warn "Keeping protected packages: ${protected[*]}"
-        if ((pass == 2)); then return 1; fi
+        if ((pass == 8)); then return 1; fi
     done
     if ((${#candidates[@]} == 0)); then return 0; fi
     dpkg-query -W -f='${Package} ${Version} ${Architecture}\n' "${candidates[@]}" >"$work/removal.expected" 2>>"$log" || return 1
@@ -899,8 +918,8 @@ if [[ $tidy == y ]]; then
         if [[ -f $work/autoremove.plan ]]; then cat "$work/autoremove.plan" >>"$log"; fi
         warn 'Package removal skipped or failed. Check the diagnostic log.'
         keep_log=y
-        run apt-get check
     fi
+    run apt-get check
     if apt-get -o DPkg::Lock::Timeout=120 clean >>"$log" 2>&1; then
         ok 'APT cache cleaned'
     else
@@ -952,10 +971,11 @@ grep -Eq 'iifname != "lo" tcp dport \{ 2398, 8888 \} drop' "$work/backend.rules"
 [[ $(stat -c '%u:%a' /etc/tproxy-server/profiles.json) == 0:400 ]] || die 'Unexpected proxy credential file permissions.'
 [[ $(stat -c '%u:%a' /etc/mtproxy/mtproxy.env) == 0:640 ]] || die 'Unexpected MTProxy credential file permissions.'
 ok 'Secret file permissions'
-if [[ $ufw_mode == new ]]; then verify_sysctl "$network_file"; fi
+if [[ $network_applied == y ]]; then verify_sysctl "$network_file"; fi
 if [[ $ping == y ]]; then verify_sysctl /etc/sysctl.d/90-tg-web-guard-ping.conf; fi
 ok 'Service checks'
 warn 'Local checks passed. Test Telegram from another network.'
+rm -rf -- "$state_dir/ufw-confirmed"
 rm -f -- "$state_dir/pending-jail" "$state"
 printf '\n%sInstallation complete.%s\nDomain: %s\nPort: 443\n\nProxy link:\nhttps://t.me/webproxy?server=%s&secret=%s\n' "$green" "$reset" "$domain" "$domain" "$secret"
 printf '\nUse a WEB Proxy-compatible Telegram client. Keep the link private.\n'
