@@ -343,10 +343,6 @@ if [[ $ban == y ]]; then
 fi
 if [[ $upgrade == y ]]; then
     printf 'Updating system packages...\n'
-    if [[ $apt_ready == n ]]; then
-        run apt-get -o APT::Update::Error-Mode=any update
-        apt_ready=y
-    fi
     run apt-get upgrade -y --with-new-pkgs --no-remove
     run apt-get check
     ok 'System packages'
@@ -360,7 +356,7 @@ if [[ $resume == n ]]; then
         die 'Required port became occupied after system updates.'
     fi
 fi
-ensure_packages ca-certificates curl git openssl bind9-dnsutils nftables build-essential libssl-dev zlib1g-dev
+ensure_packages git openssl nftables build-essential libssl-dev zlib1g-dev
 require_commands curl git openssl dig nft make gcc tar sha256sum sha512sum
 run apt-get check
 held=$(apt-mark showhold)
@@ -570,15 +566,18 @@ fi
 if [[ $tidy == y ]]; then
     printf 'Cleaning up system...\n'
     cleanup_ok=y
-    cleanup_apt=(apt-get -o DPkg::Lock::Timeout=120 -o APT::Get::Remove=true -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false -o APT::Get::Purge=false)
+    cleanup_apt=(apt-get -o DPkg::Lock::Timeout=120 -o APT::Get::Remove=true -o APT::Get::Assume-No=false -o APT::Get::Purge=false -o APT::Get::AutomaticRemove=false)
     if "${cleanup_apt[@]}" -s autoremove >"$work/autoremove.plan" 2>&1; then
         protected=n
+        candidates=()
         while read -r action pkg _; do
             case $action in
                 Inst|Conf|Purg) protected=y; break;;
                 Remv) ;;
                 *) continue;;
             esac
+            [[ $pkg =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]] || { protected=y; break; }
+            candidates+=("$pkg")
             pkg=${pkg%%:*}
             if [[ -v checked_packages[$pkg] ]]; then protected=y; break; fi
             case $pkg in
@@ -587,12 +586,20 @@ if [[ $tidy == y ]]; then
             esac
         done <"$work/autoremove.plan"
         if [[ $protected == y ]]; then
-            warn 'Autoremove plan includes protected packages or unexpected changes. Skipping package removal.'
+            warn 'Protected packages in cleanup plan. Skipping package removal.'
             cleanup_ok=n
-        elif grep -Eq '^Remv ' "$work/autoremove.plan"; then
-            printf 'Review the package removal list before confirming.\n'
-            if ! "${cleanup_apt[@]}" autoremove <&3; then
-                warn 'Package removal cancelled or failed. Continuing with cache cleanup.'
+        elif ((${#candidates[@]})); then
+            printf '%s\n' "${candidates[@]}" | sort -u >"$work/removal.expected"
+            if "${cleanup_apt[@]}" -s remove -- "${candidates[@]}" >"$work/removal.plan" 2>&1 &&
+                ! grep -Eq '^(Inst|Conf|Purg) ' "$work/removal.plan" &&
+                awk '$1=="Remv" {print $2}' "$work/removal.plan" | sort -u | cmp -s "$work/removal.expected" -; then
+                printf 'Removing unused packages: %s\n' "${candidates[*]}"
+                if ! "${cleanup_apt[@]}" -y remove -- "${candidates[@]}" >"$work/command.log" 2>&1; then
+                    warn 'Package removal failed. Continuing with cache cleanup.'
+                    cleanup_ok=n
+                fi
+            else
+                warn 'Package removal plan changed. Skipping package removal.'
                 cleanup_ok=n
             fi
         fi
