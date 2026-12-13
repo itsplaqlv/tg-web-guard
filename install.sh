@@ -174,6 +174,10 @@ field 'Domain'; domain=${REPLY,,}
 [[ ${#domain} -le 253 && $domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die 'Enter a lowercase DNS hostname without https:// or a path.'
 if [[ $resume == y ]]; then
     [[ $(cat "$state") == "$domain" ]] || die 'Resume requires the original domain.'
+    [[ -f /etc/tproxy-server/config.json && -f /etc/tproxy-server/profiles.json && -f /srv/tproxy-site/index.html ]] || die 'Pending proxy configuration is incomplete.'
+    for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service; do
+        active "$service" || die "Cannot resume: $service is not active. Repair the service first."
+    done
 fi
 field 'ACME email'; email=$REPLY
 [[ $email =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die 'Enter a valid contact email.'
@@ -257,6 +261,7 @@ if [[ $firewall == y ]]; then
             added=$(ufw show added) || die 'Cannot inspect UFW.'
             if grep -q '^ufw ' <<<"$added"; then die 'Inactive UFW has saved rules. Configure it manually.'; fi
         fi
+        [[ ! -e /etc/sysctl.d/91-tg-web-guard-network.conf ]] || die 'Existing network hardening configuration; inspect manually.'
         warn "New UFW: allow SSH (${ssh_ports[*]}), TCP 80/443; deny other incoming connections."
     fi
 fi
@@ -317,13 +322,36 @@ if [[ $ufw_mode != none ]]; then
         ufw status | grep -q '^Status: active$' || die 'Firewall is not active.'
     fi
     ok 'Firewall'
+    if [[ $ufw_mode == new ]]; then
+        # Apply only on a host without forwarding or existing firewall rules.
+        # Do not change routing, IPv6 router advertisements, or ICMP error traffic.
+        network_file=/etc/sysctl.d/91-tg-web-guard-network.conf
+        {
+            printf '%s\n' 'net.ipv4.tcp_syncookies = 1' \
+                'net.ipv4.conf.all.accept_redirects = 0' \
+                'net.ipv4.conf.default.accept_redirects = 0' \
+                'net.ipv4.conf.all.send_redirects = 0' \
+                'net.ipv4.conf.default.send_redirects = 0' \
+                'net.ipv4.conf.all.accept_source_route = 0' \
+                'net.ipv4.conf.default.accept_source_route = 0'
+            if [[ -e /proc/sys/net/ipv6/conf/all/accept_redirects ]]; then
+                printf '%s\n' 'net.ipv6.conf.all.accept_redirects = 0' \
+                    'net.ipv6.conf.default.accept_redirects = 0' \
+                    'net.ipv6.conf.all.accept_source_route = 0' \
+                    'net.ipv6.conf.default.accept_source_route = 0'
+            fi
+        } >"$network_file"
+        chmod 0644 "$network_file"
+        run sysctl -p "$network_file"
+        ok 'Network hardening'
+    fi
 fi
 
 if [[ $resume == y ]]; then
     secret=$(python3 -c 'import json,sys; c=json.load(open("/etc/tproxy-server/config.json")); assert c["public_hostname"]==sys.argv[1] and not c.get("base_path"); print(json.load(open("/etc/tproxy-server/profiles.json"))["profiles"][0]["secret"])' "$domain") || die 'Could not verify existing proxy configuration.'
     [[ $secret =~ ^[0-9a-f]{32}$ ]] || die 'Invalid existing proxy secret.'
     mkdir -m 0755 "$work/site"
-    install -m 0644 "$root/index.html" "$work/site/index.html"
+    install -m 0644 /srv/tproxy-site/index.html "$work/site/index.html"
     for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service; do
         active "$service" || die "Cannot resume: $service is not active. Repair the service first."
     done
@@ -337,7 +365,7 @@ secret=$(openssl rand -hex 16)
 printf 'Installing WEB Proxy (this may take a few minutes)...\n'
 # Feed the secret via stdin rather than exposing it in command arguments.
 if ! printf '%s\n' "$secret" | bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
-    sed "s/$secret/[REDACTED]/g" "$work/upstream.log" >>"$log"
+    sed -f <(printf 's/%s/[REDACTED]/g\n' "$secret") "$work/upstream.log" >>"$log"
     die 'Upstream installation failed. Inspect the diagnostic log; partial upstream installs require manual repair.'
 fi
 install -d -m 0700 /var/lib/tg-web-guard
@@ -383,6 +411,7 @@ JAIL
         warn 'Existing SSH jail preserved.'
     fi
     run systemctl enable --now fail2ban.service
+    if [[ $existing_jail == n ]]; then run fail2ban-client reload; fi
     run fail2ban-client status sshd
     ok 'Fail2Ban'
 fi
@@ -425,7 +454,7 @@ if [[ $tidy == y ]]; then
         while read -r action pkg _; do
             [[ $action == Remv || $action == Purg ]] || continue
             pkg=${pkg%%:*}
-            for required in "${required_packages[@]}" openssh-server systemd bash apt dpkg libc6 libgcc-s1 zlib1g libssl3 libssl3t64; do
+            for required in "${required_packages[@]}" openssh-server systemd bash apt dpkg libc6 libgcc-s1 zlib1g libssl3 libssl3t64 ufw fail2ban unattended-upgrades; do
                 if [[ $pkg == "$required" ]]; then
                     warn "Autoremove would remove required package: $pkg. Skipping package removal."
                     protected=y
@@ -477,6 +506,9 @@ for service in tproxy-firewall.service mtproxy.service tproxy-server.service cad
 done
 nft list chain inet tproxy_backend local_backend >"$work/backend.rules" || die 'Backend firewall rule missing.'
 grep -Eq 'tcp dport \{ 2398, 8888 \} drop' "$work/backend.rules" || die 'Backend firewall rule not verified.'
+[[ $(stat -c '%u:%a' /etc/tproxy-server/profiles.json) == 0:400 ]] || die 'Unexpected proxy credential file permissions.'
+[[ $(stat -c '%u:%a' /etc/mtproxy/mtproxy.env) == 0:640 ]] || die 'Unexpected MTProxy credential file permissions.'
+ok 'Secret file permissions'
 ok 'Service checks'
 warn 'Local checks passed. Test the proxy from a compatible Telegram client on another network.'
 rm -f -- "$state"
