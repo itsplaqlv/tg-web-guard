@@ -7,7 +7,7 @@ Install [Telegram WEB Proxy](https://github.com/telegramdesktop/tproxy-server) w
 ## Requirements
 
 - Clean, dedicated VPS running Debian 12+ or Ubuntu 22.04+ (x86_64, systemd).
-- Root access via SSH.
+- Root access via SSH. Only trusted users should have local access to the server.
 - At least 2 GiB free disk space on `/` and 768 MiB on an executable `/var/tmp` or `/tmp`. Recommended: at least 1 GiB RAM plus swap.
 - Domain name and email address for TLS certificates.
 
@@ -17,7 +17,7 @@ Allow your SSH port and TCP ports 80 and 443 in the provider firewall. Keep port
 
 ## Installation
 
-Review [bootstrap.sh](bootstrap.sh) and [install.sh](install.sh). Connect via SSH as `root` (for example, `ssh root@SERVER_IP`) and run the entire block. Missing basic dependencies are installed before the setup prompts.
+Review [bootstrap.sh](bootstrap.sh) and [install.sh](install.sh). Connect via SSH as `root` (for example, `ssh root@SERVER_IP`) and run the entire block. Missing basic dependencies are installed before the setup prompts. The command downloads the current `main` branch.
 
 ```bash
 bash -c '
@@ -60,13 +60,16 @@ The installer does not clear shell history or system logs. System updates may re
 
 ## Landing page
 
+> [!WARNING]
+> Use your own `index.html`. The bundled page is only an example. Identical landing pages can make servers easier to recognize. A custom page does not guarantee protection from network blocking.
+
 Use SFTP (for example, WinSCP) to replace `/srv/tproxy-site/index.html` with your own readable, self-contained HTML file. Then run as `root`:
 
 ```bash
 systemctl restart tproxy-server.service
 ```
 
-The proxy link stays the same. Identical landing pages can make servers easier to recognize. A custom page does not guarantee protection from network blocking.
+The proxy link stays the same.
 
 ## Recovery
 

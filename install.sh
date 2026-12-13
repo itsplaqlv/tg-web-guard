@@ -32,8 +32,8 @@ die() {
 }
 restore_ufw() {
     [[ -d $ufw_backup/ufw && -f $ufw_backup/default-ufw ]] || return 1
-    systemctl stop "$rollback_unit.timer" "$rollback_unit.service" >/dev/null 2>&1 || true
     ufw --force disable >/dev/null 2>&1 || return 1
+    systemctl stop "$rollback_unit.timer" "$rollback_unit.service" >/dev/null 2>&1 || true
     cp -a "$ufw_backup/ufw/." /etc/ufw/ || return 1
     cp -a "$ufw_backup/default-ufw" /etc/default/ufw || return 1
     if [[ -f $ufw_backup/enabled ]]; then
