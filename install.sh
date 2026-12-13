@@ -820,20 +820,25 @@ APT
     printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' | write_config /etc/apt/apt.conf.d/90-tg-web-guard-periodic
 fi
 
-# Let APT keep the dependencies of protected packages as well. Never
-# remove a hand-picked subset of a transaction or change manual marks.
+# APT selects obsolete kernels. Keep the running release and boot metapackages.
 protected_package() {
+    local kernel=$2
     [[ ${checked_packages[$1]:-} != keep ]] || return 0
     case $1 in
-        linux-libc-dev|libc6-dev|libssl-dev|zlib1g-dev|libgcc-*-dev|libstdc++-*-dev) return 1;;
-        linux-*|grub*|shim*|cloud-init*|openssh-*|systemd*|libsystemd*|udev|libudev*|libc6*|libssl*|libgcc*|libstdc++*|libpam*|libnss*|libcap*|zlib*|bash|sudo|apt|dpkg|ca-certificates|curl|tar|gzip|util-linux|nftables|iptables|ufw|fail2ban|unattended-upgrades) return 0;;
+        linux-*"$kernel"*|linux-base|linux-firmware*|initramfs-tools*) return 0;;
+        linux-image-[0-9]*|linux-image-unsigned-[0-9]*) return 1;;
+        linux-image-*|linux-generic*|linux-virtual*|grub*|shim*) return 0;;
+        libc6-dev|libssl-dev|zlib1g-dev|libgcc-*-dev|libstdc++-*-dev) return 1;;
+        cloud-init*|openssh-*|systemd*|libsystemd*|udev|libudev*|libc6*|libssl*|libgcc*|libstdc++*|libpam*|libnss*|libcap*|zlib*|bash|sudo|apt|dpkg|ca-certificates|curl|tar|gzip|util-linux|nftables|iptables|ufw|fail2ban|unattended-upgrades) return 0;;
         *) return 1;;
     esac
 }
 remove_unused() {
-    local pass action pkg name pattern
+    local pass action pkg name pattern running_kernel
     local -a candidates protected
     local -a apt_cmd=(apt-get -o DPkg::Lock::Timeout=120 -o APT::Get::Remove=true -o APT::Get::Assume-No=false -o APT::Get::Purge=false -o APT::Get::AutomaticRemove=false)
+    running_kernel=$(uname -r) || return 1
+    [[ -n $running_kernel ]] || return 1
     for pass in 1 2; do
         "${apt_cmd[@]}" -s autoremove >"$work/autoremove.plan" 2>&1 || return 1
         candidates=()
@@ -846,7 +851,7 @@ remove_unused() {
             esac
             [[ $pkg =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]] || return 1
             name=${pkg%%:*}
-            if protected_package "$name"; then
+            if protected_package "$name" "$running_kernel"; then
                 protected+=("$name")
                 pattern=${name//+/[+]}; pattern=${pattern//./[.]}
                 apt_cmd+=(-o "APT::NeverAutoRemove::=^$pattern$")

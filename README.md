@@ -46,7 +46,7 @@ Enter your domain and email. Answer Y/N or press Enter for the default.
 
 Keep your proxy link private. Test it in a compatible Telegram client from another network.
 
-Cleanup removes unused build tools and other unused APT dependencies. Protected packages may remain. Your files, shell history and system logs are left alone. There is no automatic reboot.
+APT selects unused packages, including old kernels. Cleanup protects the running kernel and critical packages. Your files, shell history and system logs stay intact. No automatic reboot.
 
 ## Change the landing page
 
