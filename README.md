@@ -34,6 +34,20 @@ bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/itsplaqlv/tg-w
 
 Failures inside the upstream installer require manual repair. Diagnostic logs are saved under `/var/log/tg-web-guard/`.
 
+## Custom landing page
+
+> [!WARNING]
+> Use your own `index.html`. The bundled page is only an example. Identical landing pages across deployments can make them easier to recognize. A custom page does not guarantee protection from network blocking.
+
+To replace the landing page after installation, upload your own self-contained HTML file to the server and run as root:
+
+```bash
+install -m 0644 /path/to/index.html /srv/tproxy-site/index.html
+systemctl restart tproxy-server.service
+```
+
+Replace `/path/to/index.html` with the actual path to your file.
+
 ## Features
 
 - System preflight, DNS verification and retry
