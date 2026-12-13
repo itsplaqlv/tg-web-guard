@@ -6,6 +6,9 @@ export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 UPSTREAM=c8adb8b7c6b7fc46c12ae3acb68be9070c26a8e8
 work=''
 rollback=''
+log=''
+resume=n
+state=/var/lib/tg-web-guard/pending-domain
 if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
     green=$'\033[32m'; yellow=$'\033[33m'; red=$'\033[31m'; reset=$'\033[0m'
 else
@@ -22,6 +25,9 @@ cleanup() {
         systemctl stop "$rollback.timer" >/dev/null 2>&1 || true
     fi
     [[ -z $work ]] || rm -rf -- "$work"
+    if [[ -n $log ]]; then
+        if ((rc != 0)); then warn "Diagnostic log: $log"; else rm -f -- "$log"; fi
+    fi
     exit "$rc"
 }
 trap cleanup EXIT
@@ -47,8 +53,13 @@ field() {
 active() { systemctl is-active --quiet "$1"; }
 run() {
     # Keep temporary command output private; never dump credentials into logs.
+    if [[ $1 == apt-get ]]; then
+        shift
+        set -- apt-get -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3 "$@"
+    fi
     if ! "$@" >"$work/command.log" 2>&1; then
-        die "Command failed: $1. Check the relevant local service or package logs."
+        [[ -z $log ]] || cat "$work/command.log" >>"$log"
+        die "Command failed: $1. Check the diagnostic log."
     fi
 }
 
@@ -85,11 +96,53 @@ require_commands() {
     done
 }
 
+check_resources() {
+    local disk memory sync
+    disk=$(df -Pk / | awk 'NR==2 {print $4}')
+    [[ $disk =~ ^[0-9]+$ ]] && ((disk >= 2097152)) || die 'At least 2 GiB free on / is required; free space and retry.'
+    memory=$(awk '/^(MemTotal|SwapTotal):/ {sum+=$2} END {print sum+0}' /proc/meminfo)
+    if ((memory < 1048576)); then warn 'Less than 1 GiB RAM plus swap; upstream compilation may fail.'; fi
+    sync=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
+    [[ $sync == yes ]] || warn 'System time synchronization not confirmed. Check the clock before TLS issuance.'
+}
+check_dns() {
+    local probe public_ip='' reply a_records aaaa_records local_v6
+    for probe in https://api.ipify.org https://icanhazip.com; do
+        public_ip=$(curl -4fsS --noproxy '*' --proto '=https' --max-time 10 "$probe" 2>/dev/null) || continue
+        [[ $public_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && break
+        public_ip=''
+    done
+    if [[ ! $public_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then warn 'Cannot determine public IPv4; check internet access.'; return 1; fi
+    if ! reply=$(dig +time=5 +tries=2 +noall +comments +answer A "$domain"); then
+        warn 'DNS lookup failed.'; return 1
+    fi
+    if ! grep -q 'status: NOERROR,' <<<"$reply"; then
+        warn "DNS A lookup failed: $(sed -n 's/.*status: \([^,]*\),.*/\1/p' <<<"$reply")"; return 1
+    fi
+    a_records=$(awk '$4=="A" {print $5}' <<<"$reply" | sort -u)
+    if [[ $a_records != "$public_ip" ]]; then
+        warn 'DNS A record missing or does not match this server.'
+        printf 'Server IP: %s\nDomain IP: %s\n' "$public_ip" "${a_records:-none}" >&2
+        return 1
+    fi
+    if ! reply=$(dig +time=5 +tries=2 +noall +comments +answer AAAA "$domain") || ! grep -q 'status: NOERROR,' <<<"$reply"; then
+        warn 'DNS AAAA lookup failed.'; return 1
+    fi
+    aaaa_records=$(awk '$4=="AAAA" {print $5}' <<<"$reply")
+    if [[ -n $aaaa_records ]]; then
+        local_v6=$(ip -6 -o addr show scope global | awk '{sub(/\/.*/,"",$4); print $4}') || return 1
+        if ! python3 -c 'import ipaddress,sys; local={ipaddress.IPv6Address(a) for a in sys.argv[1].split()}; sys.exit(not all(ipaddress.IPv6Address(a) in local for a in sys.argv[2].split()))' "$local_v6" "$aaaa_records"; then
+            warn 'DNS AAAA record does not match a local IPv6 address.'; return 1
+        fi
+    fi
+    return 0
+}
+
 printf '%sTG WEB GUARD%s\n\n' "$green" "$reset"
 [[ $EUID -eq 0 ]] || die 'Run with sudo bash install.sh.'
 [[ -r /etc/os-release ]] || die 'Unsupported operating system.'
 source /etc/os-release
-require_commands apt-get dpkg dpkg-query systemctl uname mkdir mktemp dirname rm
+require_commands apt-get dpkg dpkg-query systemctl uname mkdir mktemp dirname rm flock
 case $ID in
     ubuntu) minimum=22.04;; debian) minimum=12;; *) die 'Use Ubuntu or Debian.';;
 esac
@@ -97,9 +150,18 @@ dpkg --compare-versions "$VERSION_ID" ge "$minimum" || die "Requires $ID $minimu
 [[ $(uname -m) == x86_64 ]] || die 'Only x86_64 is supported by upstream.'
 [[ -d /run/systemd/system ]] || die 'A systemd host is required.'
 exec 3<>/dev/tty || die 'An interactive terminal is required.'
+exec 9>/run/lock/tg-web-guard.lock
+flock -n 9 || die 'Another installation is running.'
+[[ $# -le 1 ]] || die 'Usage: bash install.sh [--resume]'
+if [[ $# -eq 1 ]]; then
+    [[ $1 == --resume ]] || die 'Usage: bash install.sh [--resume]'
+    [[ -f $state && ! -L $state && $(stat -c '%u:%a' "$state") == 0:600 ]] || die 'No trusted pending installation found.'
+    resume=y
+fi
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 [[ -f $root/index.html && -r $root/index.html ]] || die 'index.html must be next to install.sh.'
 
+if [[ $resume == n ]]; then
 # Upstream replaces these configurations. Never overwrite an existing deployment.
 for path in /etc/caddy /usr/local/bin/caddy /etc/systemd/system/caddy.service /etc/tproxy-server /etc/mtproxy /opt/MTProxy /srv/tproxy-site /usr/local/bin/tproxy-server; do
     [[ ! -e $path && ! -L $path ]] || die "Existing $path; use a clean proxy host or integrate manually."
@@ -107,8 +169,12 @@ done
 for service in caddy.service nginx.service apache2.service mtproxy.service tproxy-server.service; do
     ! active "$service" || die "$service is already active."
 done
+fi
 field 'Domain'; domain=${REPLY,,}
 [[ ${#domain} -le 253 && $domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die 'Enter a lowercase DNS hostname without https:// or a path.'
+if [[ $resume == y ]]; then
+    [[ $(cat "$state") == "$domain" ]] || die 'Resume requires the original domain.'
+fi
 field 'ACME email'; email=$REPLY
 [[ $email =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die 'Enter a valid contact email.'
 firewall=n; ping=n; ban=n; ssh=n; updates=n; upgrade=n; tidy=n
@@ -127,30 +193,23 @@ warn 'Existing non-UFW rules are not modified; upstream always installs its loca
 ask 'Proceed' n || { printf 'Cancelled.\n'; exit 0; }
 
 work=$(mktemp -d /tmp/tg-web-guard.XXXXXXXX)
+install -d -m 0700 /var/log/tg-web-guard
+log=$(mktemp /var/log/tg-web-guard/install.XXXXXXXX.log)
+check_resources
 # Bootstrap inspection tools before checking ports and SSH. Do not install
 # optional firewall/service packages until the relevant safety checks pass.
-ensure_packages iproute2 util-linux procps
-require_commands ss ip flock sysctl systemd-run
-exec 9>/run/lock/tg-web-guard.lock
-flock -n 9 || die 'Another installation is running.'
-if [[ $upgrade == y ]]; then
-    printf 'Updating system packages...\n'
-    if [[ $apt_ready == n ]]; then
-        run apt-get -o APT::Update::Error-Mode=any update
-        apt_ready=y
-    fi
-    run apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade -y
-    ok 'System packages'
-    if [[ -e /run/reboot-required ]]; then
-        warn 'A reboot is required to finish system updates. Reboot manually when convenient.'
-    fi
-fi
+ensure_packages iproute2 util-linux procps ca-certificates curl dnsutils python3
+require_commands ss ip flock sysctl systemd-run dig curl python3
+while ! check_dns; do
+    ask 'Retry DNS check' y || die 'DNS verification failed. Fix DNS and run again.'
+done
+ok 'DNS verification'
 if [[ $firewall == y ]]; then
     ensure_packages iptables
     require_commands iptables-save ip6tables-save
 fi
 listeners=$(ss -H -lntu)
-if awk '$5 ~ /:(80|443|2398|8080|8081|8888)$/ {found=1} END {exit !found}' <<<"$listeners"; then
+if [[ $resume == n ]] && awk '$5 ~ /:(80|443|2398|8080|8081|8888)$/ {found=1} END {exit !found}' <<<"$listeners"; then
     die 'A required TCP/UDP port is already in use (80, 443, 2398, 8080, 8081, 8888).'
 fi
 
@@ -203,32 +262,35 @@ if [[ $firewall == y ]]; then
 fi
 if [[ $ssh == y ]]; then
     [[ -x /usr/sbin/sshd && -d /etc/ssh/sshd_config.d ]] && active ssh.service || die 'OpenSSH service required for SSH hardening.'
-    [[ ! -e /etc/ssh/sshd_config.d/00-tg-web-guard.conf ]] || die 'SSH hardening configuration already exists.'
+    [[ $resume == y || ! -e /etc/ssh/sshd_config.d/00-tg-web-guard.conf ]] || die 'SSH hardening configuration already exists.'
 fi
 if [[ $ban == y ]]; then
     ((${#ssh_ports[@]})) || die 'Cannot identify SSH ports for Fail2Ban.'
-    [[ ! -e /etc/fail2ban/jail.d/90-tg-web-guard.local ]] || die 'Fail2Ban configuration already exists.'
+    [[ $resume == y || ! -e /etc/fail2ban/jail.d/90-tg-web-guard.local ]] || die 'Fail2Ban configuration already exists.'
+fi
+if [[ $upgrade == y ]]; then
+    printf 'Updating system packages...\n'
+    if [[ $apt_ready == n ]]; then
+        run apt-get -o APT::Update::Error-Mode=any update
+        apt_ready=y
+    fi
+    run apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade -y
+    ok 'System packages'
+    if [[ -e /run/reboot-required ]]; then
+        warn 'A reboot is required to finish system updates. Reboot manually when convenient.'
+    fi
+fi
+if [[ $resume == n ]]; then
+    listeners=$(ss -H -lntu)
+    if awk '$5 ~ /:(80|443|2398|8080|8081|8888)$/ {found=1} END {exit !found}' <<<"$listeners"; then
+        die 'Required port became occupied after system updates.'
+    fi
 fi
 # Include the upstream MTProxy build prerequisites; upstream manages its own
 # verified Caddy and Go downloads and may repeat its package checks.
 ensure_packages ca-certificates curl git openssl dnsutils nftables build-essential libssl-dev zlib1g-dev
 require_commands curl git openssl dig nft make gcc tar sha256sum sha512sum
 ok 'Dependencies'
-
-# A direct IPv4 record is mandatory. Validate any AAAA against this host as well.
-public_ip=$(curl -4fsS --noproxy '*' --proto '=https' --max-time 15 https://api.ipify.org)
-[[ $public_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die 'Cannot determine public IPv4.'
-a_records=$(dig +time=5 +tries=2 +short A "$domain" | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' | sort -u) || die 'No DNS A record found.'
-[[ $a_records == "$public_ip" ]] || die 'DNS A record must point directly to this server.'
-aaaa_records=$(dig +time=5 +tries=2 +short AAAA "$domain") || die 'DNS AAAA lookup failed.'
-if [[ -n $aaaa_records ]]; then
-    local_v6=$(ip -6 -o addr show scope global | awk '{sub(/\/.*/,"",$4); print $4}')
-    while IFS= read -r addr; do
-        [[ $addr == *:* ]] || continue
-        grep -Fxq "$addr" <<<"$local_v6" || die 'AAAA record does not match a local IPv6 address.'
-    done <<<"$aaaa_records"
-fi
-ok 'DNS verification'
 
 if [[ $ufw_mode != none ]]; then
     if [[ $ufw_mode == new ]]; then
@@ -257,6 +319,15 @@ if [[ $ufw_mode != none ]]; then
     ok 'Firewall'
 fi
 
+if [[ $resume == y ]]; then
+    secret=$(python3 -c 'import json,sys; c=json.load(open("/etc/tproxy-server/config.json")); assert c["public_hostname"]==sys.argv[1] and not c.get("base_path"); print(json.load(open("/etc/tproxy-server/profiles.json"))["profiles"][0]["secret"])' "$domain") || die 'Could not verify existing proxy configuration.'
+    [[ $secret =~ ^[0-9a-f]{32}$ ]] || die 'Invalid existing proxy secret.'
+    mkdir -m 0755 "$work/site"
+    install -m 0644 "$root/index.html" "$work/site/index.html"
+    for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service; do
+        active "$service" || die "Cannot resume: $service is not active. Repair the service first."
+    done
+else
 run git clone --quiet --no-checkout https://github.com/telegramdesktop/tproxy-server.git "$work/upstream"
 run git -C "$work/upstream" checkout --quiet --detach "$UPSTREAM"
 [[ $(git -C "$work/upstream" rev-parse HEAD) == "$UPSTREAM" ]] || die 'Upstream revision mismatch.'
@@ -266,7 +337,12 @@ secret=$(openssl rand -hex 16)
 printf 'Installing WEB Proxy (this may take a few minutes)...\n'
 # Feed the secret via stdin rather than exposing it in command arguments.
 if ! printf '%s\n' "$secret" | bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
-    die 'Upstream installation failed. Inspect journalctl -u caddy -u mtproxy -u tproxy-server.'
+    sed "s/$secret/[REDACTED]/g" "$work/upstream.log" >>"$log"
+    die 'Upstream installation failed. Inspect the diagnostic log; partial upstream installs require manual repair.'
+fi
+install -d -m 0700 /var/lib/tg-web-guard
+printf '%s\n' "$domain" >"$state"
+chmod 0600 "$state"
 fi
 ok 'WEB Proxy'
 
@@ -282,9 +358,11 @@ if [[ $ping == y ]]; then
     ok 'Ping settings applied'
 fi
 if [[ $ban == y ]]; then
+    existing_jail=n
+    if command -v fail2ban-client >/dev/null && fail2ban-client status sshd >/dev/null 2>&1; then existing_jail=y; fi
     ensure_packages fail2ban python3-systemd iptables
     require_commands fail2ban-client
-    if ! fail2ban-client status sshd >/dev/null 2>&1; then
+    if [[ $existing_jail == n && ! -e /etc/fail2ban/jail.d/90-tg-web-guard.local ]]; then
         ports=$(IFS=,; printf '%s' "${ssh_ports[*]}")
         cat >/etc/fail2ban/jail.d/90-tg-web-guard.local <<JAIL
 [sshd]
@@ -304,12 +382,17 @@ JAIL
     else
         warn 'Existing SSH jail preserved.'
     fi
+    run systemctl enable --now fail2ban.service
     run fail2ban-client status sshd
     ok 'Fail2Ban'
 fi
 if [[ $ssh == y ]]; then
     file=/etc/ssh/sshd_config.d/00-tg-web-guard.conf
-    printf 'MaxAuthTries 4\nLoginGraceTime 45\nPermitEmptyPasswords no\n' >"$file"
+    if [[ -e $file ]]; then
+        cmp -s "$file" <(printf 'MaxAuthTries 4\nLoginGraceTime 45\nPermitEmptyPasswords no\n') || die 'Existing SSH hardening file differs; inspect it manually.'
+    else
+        printf 'MaxAuthTries 4\nLoginGraceTime 45\nPermitEmptyPasswords no\n' >"$file"
+    fi
     chmod 0644 "$file"
     effective=$(/usr/sbin/sshd -T 2>/dev/null) || effective=''
     if ! /usr/sbin/sshd -t || ! grep -Fxq 'maxauthtries 4' <<<"$effective" || ! grep -Fxq 'logingracetime 45' <<<"$effective" || ! grep -Fxq 'permitemptypasswords no' <<<"$effective" || ! systemctl reload ssh.service; then
@@ -331,8 +414,6 @@ APT
     else
         printf '%s\n' 'Unattended-Upgrade::Origins-Pattern { "origin=Debian,codename=${distro_codename}-security,label=Debian-Security"; "origin=Debian,codename=${distro_codename},label=Debian-Security"; };' >>/etc/apt/apt.conf.d/99-tg-web-guard-security
     fi
-    run systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
-    ok 'Security updates'
 fi
 
 if [[ $tidy == y ]]; then
@@ -374,6 +455,11 @@ if [[ $tidy == y ]]; then
     if [[ $cleanup_ok == y ]]; then ok 'System cleanup'; else warn 'System cleanup partially completed.'; fi
 fi
 
+if [[ $updates == y ]]; then
+    run systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+    ok 'Security updates'
+fi
+
 # Check readiness and the actual certificate/site, not just running processes.
 run curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:8081/readyz
 ready=n
@@ -386,6 +472,13 @@ cmp -s "$work/site/index.html" "$work/site-response" || die 'Landing page respon
 for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service; do active "$service" || die "$service is not active."; done
 ok 'TLS certificate'
 ok 'Landing page'
+for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service refresh-mtproxy-config.timer; do
+    systemctl is-enabled --quiet "$service" || die "$service is not enabled at boot."
+done
+nft list chain inet tproxy_backend local_backend >"$work/backend.rules" || die 'Backend firewall rule missing.'
+grep -Eq 'tcp dport \{ 2398, 8888 \} drop' "$work/backend.rules" || die 'Backend firewall rule not verified.'
 ok 'Service checks'
+warn 'Local checks passed. Test the proxy from a compatible Telegram client on another network.'
+rm -f -- "$state"
 printf '\n%sInstallation complete.%s\nDomain: %s\nPort: 443\n\nProxy link:\nhttps://t.me/webproxy?server=%s&secret=%s\n' "$green" "$reset" "$domain" "$domain" "$secret"
 printf '\nUse a WEB Proxy-compatible Telegram client. Keep the link private.\n'
