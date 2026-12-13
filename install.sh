@@ -271,7 +271,7 @@ Dpkg::Options { "--force-confdef"; "--force-confold"; };
 APT
 export APT_CONFIG="$work/apt.conf"
 check_resources
-ensure_packages iproute2 util-linux procps ca-certificates curl dnsutils python3
+ensure_packages iproute2 util-linux procps ca-certificates curl bind9-dnsutils python3
 require_commands ss ip flock sysctl systemd-run dig curl python3
 while ! check_dns; do
     ask 'Retry DNS check' y || die 'DNS verification failed. Fix DNS and run again.'
@@ -360,7 +360,7 @@ if [[ $resume == n ]]; then
         die 'Required port became occupied after system updates.'
     fi
 fi
-ensure_packages ca-certificates curl git openssl dnsutils nftables build-essential libssl-dev zlib1g-dev
+ensure_packages ca-certificates curl git openssl bind9-dnsutils nftables build-essential libssl-dev zlib1g-dev
 require_commands curl git openssl dig nft make gcc tar sha256sum sha512sum
 run apt-get check
 held=$(apt-mark showhold)
