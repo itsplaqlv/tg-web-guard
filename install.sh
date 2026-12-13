@@ -467,7 +467,7 @@ else
     fi
 fi
 printf 'Installing WEB Proxy (this may take a few minutes)...\n'
-if ! printf '%s\n' "$secret" | bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
+if ! printf '%s\n' "$secret" | env GOCACHE="$work/go-cache" GOMODCACHE="$work/go-modcache" GOPATH="$work/go-path" bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
     sed -f <(printf 's/%s/[REDACTED]/g\n' "$secret") "$work/upstream.log" >>"$log"
     die 'Upstream installation failed. Inspect the diagnostic log and retry with --resume.'
 fi
@@ -569,11 +569,42 @@ fi
 
 if [[ $tidy == y ]]; then
     printf 'Cleaning up system...\n'
-    if apt-get -o DPkg::Lock::Timeout=120 clean >"$work/command.log" 2>&1; then
-        ok 'System cleanup'
+    cleanup_ok=y
+    cleanup_apt=(apt-get -o DPkg::Lock::Timeout=120 -o APT::Get::Remove=true -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false -o APT::Get::Purge=false)
+    if "${cleanup_apt[@]}" -s autoremove >"$work/autoremove.plan" 2>&1; then
+        protected=n
+        while read -r action pkg _; do
+            case $action in
+                Inst|Conf|Purg) protected=y; break;;
+                Remv) ;;
+                *) continue;;
+            esac
+            pkg=${pkg%%:*}
+            if [[ -v checked_packages[$pkg] ]]; then protected=y; break; fi
+            case $pkg in
+                linux-*|openssh-*|systemd*|libsystemd*|udev|libudev*|libc6*|libssl*|libgcc*|libstdc++*|libpam*|libnss*|libcap*|zlib*|bash|apt|dpkg|ca-certificates|curl|tar|gzip|util-linux|nftables|iptables|ufw|fail2ban|unattended-upgrades)
+                    protected=y; break;;
+            esac
+        done <"$work/autoremove.plan"
+        if [[ $protected == y ]]; then
+            warn 'Autoremove plan includes protected packages or unexpected changes. Skipping package removal.'
+            cleanup_ok=n
+        elif grep -Eq '^Remv ' "$work/autoremove.plan"; then
+            printf 'Review the package removal list before confirming.\n'
+            if ! "${cleanup_apt[@]}" autoremove <&3; then
+                warn 'Package removal cancelled or failed. Continuing with cache cleanup.'
+                cleanup_ok=n
+            fi
+        fi
     else
-        warn 'APT cache cleanup failed. No packages were removed.'
+        warn 'Could not verify unused packages. Skipping package removal.'
+        cleanup_ok=n
     fi
+    if ! apt-get -o DPkg::Lock::Timeout=120 clean >"$work/command.log" 2>&1; then
+        warn 'APT cache cleanup failed.'
+        cleanup_ok=n
+    fi
+    if [[ $cleanup_ok == y ]]; then ok 'System cleanup'; else warn 'System cleanup partially completed.'; fi
 fi
 
 if [[ $updates == y ]]; then
