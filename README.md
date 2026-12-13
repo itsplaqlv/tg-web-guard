@@ -9,6 +9,7 @@ A minimal Telegram WEB Proxy installer with optional server hardening.
 - Ubuntu 22.04+ or Debian 12+ (x86_64, systemd)
 - Root access and an interactive SSH terminal
 - A dedicated domain pointing directly to the server's public IPv4
+- At least 2 GiB free disk space on / (1 GiB RAM plus swap recommended)
 - An ACME contact email
 - Free TCP ports 80, 443, 2398, 8080, 8081 and 8888; no conflicting UDP listeners
 - Provider firewall allowing TCP 80/443 and SSH; backend ports must stay private
@@ -23,15 +24,24 @@ bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/itsplaqlv/tg-w
 ```
 
 Enter your domain and email, select security options, and confirm.
-The installer prints a private Telegram proxy link after local checks pass.
+The installer prints a private Telegram proxy link after local checks pass. A WEB Proxy-compatible Telegram client is required; the public link handler may not yet be supported.
+
+If a later step fails after the proxy was installed, resume with:
+
+```bash
+bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash -s -- --resume'
+```
+
+Failures inside the upstream installer require manual repair. Diagnostic logs are saved under `/var/log/tg-web-guard/`.
 
 ## Features
 
+- System preflight, DNS verification and retry
 - Optional system package upgrade before installation
 - Optional APT cleanup after installation
 - WEB Proxy, automatic TLS and service startup
 - Public landing page from `index.html`
-- Optional UFW, ping blocking, Fail2Ban, SSH hardening and security updates
+- Optional UFW, network hardening on dedicated hosts, ping blocking, Fail2Ban, SSH hardening and security updates
 
 ## License
 
