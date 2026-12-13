@@ -2,7 +2,12 @@
 
 Install Telegram WEB Proxy and optional server protection on a clean VPS.
 
-**Tested on:** Debian 13 and Ubuntu 26.04 LTS. Installation, connectivity and reboot tests passed on earlier revisions. The latest changes still require a live VPS test.
+**Tested on:**
+
+- Debian 13: current installer tested on a live VPS with default options. Proxy connectivity, HTTPS, firewall, Fail2Ban, reboot persistence and APT cache cleanup verified.
+- Ubuntu 26.04 LTS: earlier revision tested on a live VPS; current installer not yet retested.
+
+SSH hardening, recovery and actual automatic package removal with the current installer remain untested.
 
 ## Requirements
 
