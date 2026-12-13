@@ -1,23 +1,30 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
-bash -n install.sh bootstrap.sh
+bash -n install.sh
 bash -n bootstrap.sh
 
-# Load only installer helpers; never execute the root-level installation.
 source <(sed '/^printf .*TG WEB GUARD/,$d' install.sh)
 domain=proxy.example.test
 scenario=ok
-curl() { printf '%s\n' 203.0.113.10; }
+curl() {
+    case $scenario in
+        no_ip) printf '%s\n' 203.0.113.10; return 1;;
+        fallback) if [[ $* == *api.ipify.org* ]]; then return 1; fi;;
+    esac
+    printf '%s\n' 203.0.113.10
+}
 dig() {
     local type='A' status=NOERROR
     for arg in "$@"; do [[ $arg != AAAA ]] || type=AAAA; done
     if [[ $scenario == nxdomain ]]; then status=NXDOMAIN; fi
+    if [[ $scenario == servfail || ( $scenario == aaaa_fail && $type == AAAA ) ]]; then status=SERVFAIL; fi
     printf ';; ->>HEADER<<- opcode: QUERY, status: %s, id: 1\n' "$status"
     if [[ $type == A ]]; then
         case $scenario in
             mismatch) printf '%s 300 IN A 203.0.113.20\n' "$domain";;
-            missing|nxdomain) ;;
+            missing|nxdomain|servfail) ;;
+            multiple) printf '%s 300 IN A 203.0.113.10\n%s 300 IN A 203.0.113.20\n' "$domain" "$domain";;
             *) printf '%s 300 IN A 203.0.113.10\n' "$domain";;
         esac
     elif [[ $scenario == ipv6 || $scenario == ipv6_bad ]]; then
@@ -30,13 +37,11 @@ dig() {
 }
 ip() { printf '2: eth0 inet6 2001:db8::1/64 scope global\n'; }
 check_dns
-for scenario in mismatch missing nxdomain ipv6_bad; do
+for scenario in mismatch missing nxdomain ipv6_bad servfail aaaa_fail multiple no_ip; do
     if check_dns; then printf 'Unexpected DNS success: %s\n' "$scenario" >&2; exit 1; fi
 done
-scenario=ipv6
-check_dns
+for scenario in ipv6 fallback; do check_dns; done
 
-# Mock package state and apt calls; test that only missing packages are installed.
 package_installed() { [[ $1 == present || ( $1 == missing && $installed == y ) ]]; }
 installed=n
 calls=()
