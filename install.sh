@@ -5,13 +5,17 @@ export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 
 UPSTREAM=c8adb8b7c6b7fc46c12ae3acb68be9070c26a8e8
 work=''
-rollback=''
 ufw_backup=''
+rollback_unit=tg-web-guard-rollback
 log=''
+keep_log=n
 resume=n
 retry_upstream=n
 resume_clean=n
 state=/var/lib/tg-web-guard/pending-domain
+state_dir=${state%/*}
+proxy_paths=(/etc/caddy /usr/local/bin/caddy /etc/systemd/system/caddy.service /etc/tproxy-server /etc/mtproxy /opt/MTProxy /srv/tproxy-site /usr/local/bin/tproxy-server)
+proxy_units=(tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service refresh-mtproxy-config.timer)
 if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
     green=$'\033[32m'; yellow=$'\033[33m'; red=$'\033[31m'; reset=$'\033[0m'
 else
@@ -24,26 +28,27 @@ die() {
     if [[ -n $log ]]; then printf '[ERROR] %s\n' "$*" >>"$log"; fi
     exit 1
 }
+restore_ufw() {
+    ufw --force disable >/dev/null 2>&1 || return 1
+    systemctl stop "$rollback_unit.timer" >/dev/null 2>&1 || true
+    cp -a "$ufw_backup/ufw/." /etc/ufw/ || return 1
+    cp -a "$ufw_backup/default-ufw" /etc/default/ufw || return 1
+    if [[ -f $ufw_backup/enabled ]]; then systemctl enable ufw.service >/dev/null 2>&1 || return 1; fi
+    rm -rf -- "$ufw_backup" || return 1
+    ufw_backup=''
+    warn 'New firewall disabled; original UFW configuration restored.'
+}
 cleanup() {
     local rc=$?
     trap - EXIT
     if [[ -n $ufw_backup ]]; then
-        if ufw --force disable >/dev/null 2>&1; then
-            if [[ -n $rollback ]]; then systemctl stop "$rollback.timer" >/dev/null 2>&1 || true; fi
-            if cp -a "$ufw_backup/ufw/." /etc/ufw/ && cp -a "$ufw_backup/default-ufw" /etc/default/ufw; then
-                warn 'New firewall disabled; original UFW configuration restored.'
-            else
-                warn 'Could not restore UFW configuration; inspect it before retrying.'
-            fi
-        else
-            warn 'Could not disable the new firewall; the rollback timer was left active if scheduled.'
-        fi
+        restore_ufw || warn "UFW rollback failed. Backup preserved at $ufw_backup."
     fi
     [[ -z $work ]] || rm -rf -- "$work"
     if [[ -n $log ]]; then
-        if ((rc != 0)); then
+        if ((rc != 0)) || [[ $keep_log == y ]]; then
             warn "Diagnostic log: $log"
-            if [[ -f $state ]]; then warn 'A pending installation may be resumed with --resume.'; fi
+            if ((rc != 0)) && [[ -f $state ]]; then warn 'A pending installation may be resumed with --resume.'; fi
         else
             rm -f -- "$log"
         fi
@@ -56,10 +61,12 @@ trap 'exit 143' TERM HUP
 trap 'die "Installation failed at line $LINENO. Inspect local service logs."' ERR
 ask() {
     local prompt=$1 default=$2 answer hint='y/N'
+    local -a timeout=()
+    if [[ -n ${3:-} ]]; then timeout=(-t "$3"); fi
     [[ $default == y ]] && hint='Y/n'
     while true; do
         printf '%s? [%s]: ' "$prompt" "$hint"
-        read -r -u 3 answer || die 'Input closed.'
+        read -r -u 3 "${timeout[@]}" answer || die 'Input closed or timed out.'
         case ${answer,,} in
             y|yes) return 0;; n|no) return 1;;
             '') [[ $default == y ]] && return 0; return 1;;
@@ -71,6 +78,30 @@ field() {
     IFS= read -r -u 3 REPLY || die 'Input closed.'
 }
 active() { systemctl is-active --quiet "$1"; }
+write_config() {
+    local tmp
+    tmp=$(mktemp "${1%/*}/.tg-web-guard.XXXXXXXX")
+    cat >"$tmp"
+    chmod 0644 "$tmp"
+    mv -T -- "$tmp" "$1"
+}
+check_backend_secret() {
+    local value
+    value=$(sed -n 's/^MTPROXY_SECRET=//p' /etc/mtproxy/mtproxy.env) || die 'Cannot read MTProxy credentials.'
+    [[ $value == "$secret" ]] || die 'MTProxy and WEB Proxy secrets differ. Check the configuration before retrying.'
+}
+check_nftables() {
+    if active nftables.service || systemctl is-enabled --quiet nftables.service; then
+        die 'nftables.service can erase the private backend rules. Resolve the conflict before installing.'
+    fi
+}
+check_ufw() {
+    ufw status | grep '^Status: active$' >/dev/null || die 'Firewall is not active.'
+    if ! systemctl is-enabled --quiet ufw.service || ! grep -qi '^ENABLED=yes$' /etc/ufw/ufw.conf; then
+        if [[ $ufw_mode == new ]]; then die 'UFW is not enabled at boot.'; fi
+        warn 'Existing UFW is not enabled at boot. Check its configuration.'
+    fi
+}
 run() {
     local attempt=1
     if [[ $1 == apt-get ]]; then
@@ -98,10 +129,19 @@ package_installed() {
     [[ $status == installed ]]
 }
 ensure_packages() {
-    local pkg
-    local -a pending=()
+    local pkg mode=keep
+    local -a pending=() options=()
+    if [[ $1 == --temporary ]]; then
+        shift
+        if [[ $tidy == y ]]; then mode=temporary; fi
+    fi
     for pkg in "$@"; do
-        [[ -v checked_packages[$pkg] ]] || pending+=("$pkg")
+        [[ ! -v checked_packages[$pkg] ]] || continue
+        if [[ $mode == temporary ]] && package_installed "$pkg"; then
+            if [[ $resume == n ]]; then checked_packages[$pkg]=keep; fi
+            continue
+        fi
+        pending+=("$pkg")
     done
     if ((${#pending[@]})); then
         if [[ $apt_ready == n ]]; then
@@ -109,10 +149,16 @@ ensure_packages() {
             apt_ready=y
         fi
         printf 'Checking dependencies: %s\n' "${pending[*]}"
-        run apt-get install -y --no-remove --no-install-recommends "${pending[@]}"
+        # Keep new build tools through this transaction only. APT can then
+        # remove them on cleanup, including after an interrupted build.
+        if [[ $mode == temporary ]]; then
+            options+=(--mark-auto)
+            for pkg in "${pending[@]}"; do options+=(-o "APT::NeverAutoRemove::=^$pkg$"); done
+        fi
+        run apt-get install -y --no-remove --no-install-recommends "${options[@]}" "${pending[@]}"
         for pkg in "${pending[@]}"; do
             package_installed "$pkg" || die "Dependency not installed: $pkg."
-            checked_packages[$pkg]=1
+            checked_packages[$pkg]=$mode
         done
     fi
 }
@@ -124,9 +170,9 @@ require_commands() {
 }
 
 check_firewall_listeners() {
-    local proto addr peer processes port known p current
+    local proto addr processes port known p current
     current=$(ss -H -lntup) || die 'Cannot inspect listening sockets.'
-    while read -r proto _ _ _ addr peer processes; do
+    while read -r proto _ _ _ addr _ processes; do
         [[ -z $addr || $addr == 127.* || $addr == '[::1]:'* || $addr == '::1:'* ]] && continue
         port=${addr##*:}; known=n
         for p in "${ssh_ports[@]}"; do [[ $proto == tcp && $port == "$p" ]] && known=y; done
@@ -245,11 +291,13 @@ dpkg --compare-versions "$VERSION_ID" ge "$minimum" || die "Requires $ID $minimu
 [[ $(uname -m) == x86_64 ]] || die 'Only x86_64 is supported by upstream.'
 [[ -d /run/systemd/system ]] || die 'A systemd host is required.'
 exec 3<>/dev/tty || die 'An interactive terminal is required.'
-exec 9>/run/lock/tg-web-guard.lock
+install -d -m 0700 /run/tg-web-guard
+exec 9>/run/tg-web-guard/install.lock
 flock -n 9 || die 'Another installation is running.'
 [[ $# -le 1 ]] || die 'Usage: bash install.sh [--resume]'
 if [[ $# -eq 1 ]]; then
     [[ $1 == --resume ]] || die 'Usage: bash install.sh [--resume]'
+    [[ -d $state_dir && ! -L $state_dir && $(stat -c '%u:%a' "$state_dir") == 0:700 ]] || die 'Invalid installation state directory.'
     [[ -f $state && ! -L $state && $(stat -c '%u:%a' "$state") == 0:600 ]] || die 'No trusted pending installation found.'
     mapfile -t pending <"$state"
     case ${#pending[@]} in
@@ -264,7 +312,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
 if [[ $resume == n ]]; then
 [[ ! -e $state && ! -L $state ]] || die 'A pending installation exists. Use --resume.'
-for path in /etc/caddy /usr/local/bin/caddy /etc/systemd/system/caddy.service /etc/tproxy-server /etc/mtproxy /opt/MTProxy /srv/tproxy-site /usr/local/bin/tproxy-server; do
+for path in "${proxy_paths[@]}"; do
     [[ ! -e $path && ! -L $path ]] || die "Existing $path; use a clean proxy host or integrate manually."
 done
 for service in caddy.service nginx.service apache2.service mtproxy.service tproxy-server.service; do
@@ -282,14 +330,14 @@ if [[ $resume == y ]]; then
             ! active "$service" || die "$service is already active."
         done
         resume_clean=y
-        for path in /etc/caddy /usr/local/bin/caddy /etc/systemd/system/caddy.service /etc/tproxy-server /etc/mtproxy /opt/MTProxy /srv/tproxy-site /usr/local/bin/tproxy-server; do
+        for path in "${proxy_paths[@]}"; do
             if [[ -e $path || -L $path ]]; then resume_clean=n; fi
         done
         for service in caddy.service mtproxy.service tproxy-server.service tproxy-firewall.service; do
             if active "$service"; then resume_clean=n; fi
         done
     else
-        [[ -f /etc/tproxy-server/config.json && -f /etc/tproxy-server/profiles.json && -f /srv/tproxy-site/index.html ]] || die 'Pending proxy configuration is incomplete.'
+        [[ -f /etc/tproxy-server/config.json && -f /etc/tproxy-server/profiles.json && -f /etc/mtproxy/mtproxy.env && -f /srv/tproxy-site/index.html ]] || die 'Pending proxy configuration is incomplete.'
     fi
 else
     field 'Domain'; domain=${REPLY,,}
@@ -299,6 +347,7 @@ fi
 if [[ $resume == n || $retry_upstream == y ]]; then
     [[ $email =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die 'Enter a valid contact email.'
 fi
+check_nftables
 firewall=n; ping=n; ban=n; ssh=n; updates=n; upgrade=n; tidy=n
 upgrade_default=y
 [[ $resume == n ]] || upgrade_default=n
@@ -311,7 +360,7 @@ if ask 'Configure firewall' "$firewall_default"; then firewall=y; if ask 'Block 
 if ask 'Enable Fail2Ban' y; then ban=y; fi
 if ask 'Enable SSH hardening' n; then ssh=y; fi
 if ask 'Enable security updates' y; then updates=y; fi
-if ask 'Clean up system after installation' y; then tidy=y; fi
+if ask 'Remove unused APT packages and clear the package cache' y; then tidy=y; fi
 
 if [[ $upgrade == y ]]; then
     warn 'Updates may restart services. No automatic reboot.'
@@ -319,9 +368,29 @@ fi
 warn 'Provider firewall: allow SSH and TCP 80/443 only.'
 warn 'Existing firewall rules retained; backend rules added.'
 if [[ $retry_upstream == y ]]; then warn 'Resuming the pending upstream installation; proxy services may restart.'; fi
+if [[ $resume == y && -d $state_dir/ufw-before ]]; then warn 'Unconfirmed firewall detected. Its original settings will be restored first.'; fi
 ask 'Proceed' n || { printf 'Cancelled.\n'; exit 0; }
 
-work=$(mktemp -d /tmp/tg-web-guard.XXXXXXXX)
+if [[ $resume == y && -d $state_dir/ufw-before ]]; then
+    ufw_backup="$state_dir/ufw-before"
+    restore_ufw || die 'Cannot restore the unconfirmed firewall.'
+fi
+check_resources
+# Small VPSs often mount /tmp in RAM. Prefer disk for the build.
+for tmpbase in /var/tmp /tmp; do
+    [[ -d $tmpbase ]] || continue
+    if [[ $resume == n || $retry_upstream == y ]]; then
+        disk=$(df -Pk "$tmpbase" | awk 'NR==2 {print $4}')
+        if [[ ! $disk =~ ^[0-9]+$ ]] || ((disk < 786432)); then continue; fi
+    fi
+    work=$(mktemp -d "$tmpbase/tg-web-guard.XXXXXXXX") || continue
+    printf '#!/bin/sh\nexit 0\n' >"$work/exec-test"
+    chmod 0700 "$work/exec-test"
+    if "$work/exec-test" 2>/dev/null; then break; fi
+    rm -rf -- "$work"
+    work=''
+done
+[[ -n $work ]] || die 'Need an executable /var/tmp or /tmp with 768 MiB free for the build.'
 install -d -m 0700 /var/log/tg-web-guard
 log=$(mktemp /var/log/tg-web-guard/install.XXXXXXXX.log)
 cat >"$work/apt.conf" <<'APT'
@@ -332,8 +401,11 @@ APT::Get::Remove "false";
 Dpkg::Options { "--force-confdef"; "--force-confold"; };
 APT
 export APT_CONFIG="$work/apt.conf"
-check_resources
-ensure_packages iproute2 util-linux procps ca-certificates curl bind9-dnsutils python3
+ensure_packages iproute2 util-linux procps ca-certificates curl python3
+if [[ $ban == y ]] && ! apt-cache show fail2ban >/dev/null 2>&1; then
+    die 'Fail2Ban unavailable. On Ubuntu check the Universe repository, or retry without Fail2Ban.'
+fi
+ensure_packages --temporary bind9-dnsutils
 require_commands ss ip flock sysctl systemd-run dig curl python3
 while ! check_dns; do
     ask 'Retry DNS check' y || die 'DNS verification failed. Fix DNS and run again.'
@@ -352,6 +424,7 @@ if [[ $resume == y ]]; then
             secret=$existing_secret
         fi
     fi
+    if [[ -e /etc/mtproxy/mtproxy.env ]]; then check_backend_secret; fi
 fi
 if [[ $firewall == y ]]; then
     ensure_packages iptables
@@ -378,16 +451,10 @@ ufw_mode=none
 if [[ $firewall == y ]]; then
     if command -v ufw >/dev/null && ufw status | grep '^Status: active$' >/dev/null; then
         ufw_mode=existing
-        if active nftables.service || systemctl is-enabled --quiet nftables.service; then
-            die 'UFW and nftables.service are both configured. Resolve the firewall conflict manually.'
-        fi
         warn 'Existing UFW rules and default policies will be preserved.'
     else
         ufw_mode=new
         [[ $resume == n || $resume_clean == y ]] || die 'Cannot initialize a new UFW firewall on a partial proxy installation; resume with firewall disabled.'
-        if active nftables.service || systemctl is-enabled --quiet nftables.service; then
-            die 'nftables.service is active or enabled. Configure the firewall manually to avoid conflicts.'
-        fi
         ((${#ssh_ports[@]})) || die 'Cannot identify the SSH port. Re-run with firewall disabled.'
         [[ $(sysctl -n net.ipv4.ip_forward) == 0 && $(sysctl -n net.ipv6.conf.all.forwarding 2>/dev/null || echo 0) == 0 ]] || die 'IP forwarding is active. Configure the existing VPN firewall manually.'
         check_firewall_listeners
@@ -438,8 +505,13 @@ if [[ $resume == n || $resume_clean == y ]]; then
         die 'Required port became occupied after system updates.'
     fi
 fi
-ensure_packages git openssl nftables build-essential libssl-dev zlib1g-dev
-require_commands curl git openssl dig nft make gcc tar sha256sum sha512sum
+ensure_packages openssl nftables
+check_nftables
+require_commands curl openssl dig nft
+if [[ $resume == n || $retry_upstream == y ]]; then
+    ensure_packages --temporary git build-essential libssl-dev zlib1g-dev
+    require_commands git make gcc tar sha256sum
+fi
 run apt-get check
 held=$(apt-mark showhold)
 if [[ -n $held ]]; then warn 'APT package holds are preserved; held packages may not be updated.'; fi
@@ -466,17 +538,20 @@ if [[ $ufw_mode != none ]]; then
     else
         rules=$(nft list ruleset) || die 'Cannot inspect nftables after dependency installation.'
         [[ -z $rules ]] || die 'Existing nftables rules detected after dependency installation.'
-        if active nftables.service || systemctl is-enabled --quiet nftables.service; then
-            die 'nftables.service is active or enabled. Configure the firewall manually.'
-        fi
         check_firewall_listeners
         ensure_packages ufw
         require_commands ufw
         grep -Eq '^IPV6=yes$' /etc/default/ufw || die 'UFW IPv6 support is not enabled.'
-        mkdir -m 0700 "$work/ufw-before"
-        cp -a /etc/ufw "$work/ufw-before/ufw"
-        cp -a /etc/default/ufw "$work/ufw-before/default-ufw"
-        ufw_backup="$work/ufw-before"
+        # Keep the original rules across a power loss. Do not boot into
+        # the new policy until a second SSH connection is confirmed.
+        [[ ! -e $state_dir/ufw-before ]] || die 'An earlier UFW backup needs inspection.'
+        backup=$(mktemp -d "$state_dir/ufw.XXXXXXXX")
+        cp -a /etc/ufw "$backup/ufw"
+        cp -a /etc/default/ufw "$backup/default-ufw"
+        if systemctl is-enabled --quiet ufw.service; then touch "$backup/enabled"; fi
+        mv -T "$backup" "$state_dir/ufw-before"
+        ufw_backup="$state_dir/ufw-before"
+        run systemctl disable ufw.service
         run ufw default deny incoming
         run ufw default allow outgoing
         for p in "${ssh_ports[@]}"; do run ufw allow "$p/tcp"; done
@@ -485,15 +560,16 @@ if [[ $ufw_mode != none ]]; then
     run ufw allow 80/tcp
     run ufw allow 443/tcp
     if [[ $ufw_mode == new ]]; then
-        rollback="tg-web-guard-rollback-$$"
-        systemd-run --quiet --unit="$rollback" --on-active=3min /usr/sbin/ufw --force disable
+        systemd-run --quiet --unit="$rollback_unit" --on-active=3min --timer-property=AccuracySec=1s /usr/sbin/ufw --force disable
         run ufw --force enable
         warn 'Open a second SSH session. Confirm within 3 min or UFW disables.'
-        ask 'Second SSH session connected' n || die 'Firewall activation cancelled.'
-        systemctl is-active --quiet "$rollback.timer" || die 'Firewall confirmation timed out.'
-        systemctl stop "$rollback.timer"
-        ufw status | grep '^Status: active$' >/dev/null || die 'Firewall is not active.'
-        rollback=''
+        ask 'Second SSH session connected' n 180 || die 'Firewall activation cancelled.'
+        active "$rollback_unit.timer" || die 'Firewall confirmation timed out.'
+        systemctl stop "$rollback_unit.timer"
+        if active "$rollback_unit.service"; then die 'Firewall rollback already started.'; fi
+        run systemctl enable ufw.service
+        check_ufw
+        rm -rf -- "$ufw_backup"
         ufw_backup=''
     fi
     ok 'Firewall'
@@ -513,8 +589,7 @@ if [[ $ufw_mode != none ]]; then
                     'net.ipv6.conf.all.accept_source_route = 0' \
                     'net.ipv6.conf.default.accept_source_route = 0'
             fi
-        } >"$network_file"
-        chmod 0644 "$network_file"
+        } | write_config "$network_file"
         apply_sysctl "$network_file"
         ok 'Network hardening'
     fi
@@ -523,11 +598,11 @@ fi
 if [[ $resume == y && $retry_upstream == n ]]; then
     mkdir -m 0755 "$work/site"
     install -m 0644 /srv/tproxy-site/index.html "$work/site/index.html"
-    for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service refresh-mtproxy-config.timer; do
+    for service in "${proxy_units[@]}"; do
         run systemctl enable --now "$service"
     done
 else
-run git clone --quiet --no-checkout https://github.com/telegramdesktop/tproxy-server.git "$work/upstream"
+run git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=90 clone --quiet --no-checkout https://github.com/telegramdesktop/tproxy-server.git "$work/upstream"
 run git -C "$work/upstream" checkout --quiet --detach "$UPSTREAM"
 [[ $(git -C "$work/upstream" rev-parse HEAD) == "$UPSTREAM" ]] || die 'Upstream revision mismatch.'
 run python3 -I - "$work/upstream/deploy" <<'PY'
@@ -536,6 +611,13 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 patches = [
+    (
+        "install-mtproxy.sh",
+        'mv "$build_directory" "$source_directory"',
+        'install -Dm0755 "$build_directory/objs/bin/mtproto-proxy" "$temporary/runtime/objs/bin/mtproto-proxy"\n'
+        '\tinstall -m0644 "$build_directory/.tproxy-commit" "$temporary/runtime/.tproxy-commit"\n'
+        '\tmv "$temporary/runtime" "$source_directory"',
+    ),
     (
         "install.sh",
         "apt-get update\napt-get install -y --no-install-recommends ca-certificates curl nftables\n",
@@ -603,9 +685,14 @@ for name, old, new in patches:
     if source.count(old) != 1:
         raise SystemExit(f"Unexpected upstream source: {name}")
     path.write_text(source.replace(old, new, 1))
+for name in ("install.sh", "install-mtproxy.sh", "refresh-mtproxy-config.sh"):
+    path = root / name
+    source = path.read_text().replace("curl --fail", "curl --connect-timeout 15 --max-time 300 --retry 2 --fail")
+    path.write_text(source.replace("/tmp/", '"${TMPDIR:-/tmp}"/'))
 PY
 run bash -n "$work/upstream/deploy/install.sh"
 run bash -n "$work/upstream/deploy/install-mtproxy.sh"
+run bash -n "$work/upstream/deploy/refresh-mtproxy-config.sh"
 for pkg in ca-certificates curl nftables build-essential iproute2 libssl-dev util-linux zlib1g-dev; do
     package_installed "$pkg" || die "Upstream dependency missing: $pkg."
 done
@@ -615,10 +702,15 @@ if [[ $retry_upstream == y && -f /srv/tproxy-site/index.html ]]; then
     install -m 0644 /srv/tproxy-site/index.html "$work/site/index.html"
 fi
 printf 'Installing WEB Proxy (this may take a few minutes)...\n'
-if ! printf '%s\n' "$secret" | env GOTOOLCHAIN=local TG_WEB_GUARD_GO_DIR="$work/go-toolchain" GOCACHE="$work/go-cache" GOMODCACHE="$work/go-modcache" GOPATH="$work/go-path" bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
+mkdir -p "$work/config/go/telemetry"
+printf 'off\n' >"$work/config/go/telemetry/mode"
+if ! printf '%s\n' "$secret" | env TMPDIR="$tmpbase" XDG_CONFIG_HOME="$work/config" GOTOOLCHAIN=local \
+    TG_WEB_GUARD_GO_DIR="$work/go-toolchain" GOCACHE="$work/go-cache" GOMODCACHE="$work/go-modcache" GOPATH="$work/go-path" \
+    bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
     sed -f <(printf 's/%s/[REDACTED]/g\n' "$secret") "$work/upstream.log" >>"$log"
     die 'Upstream installation failed. Inspect the diagnostic log and retry with --resume.'
 fi
+check_backend_secret
 pending_tmp=$(mktemp /var/lib/tg-web-guard/pending.XXXXXXXX)
 printf '%s\n' "$domain" >"$pending_tmp"
 mv -T -- "$pending_tmp" "$state"
@@ -627,9 +719,10 @@ ok 'WEB Proxy'
 
 if [[ $ping == y ]]; then
     file=/etc/sysctl.d/90-tg-web-guard-ping.conf
-    printf 'net.ipv4.icmp_echo_ignore_all = 1\n' >"$file"
-    if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then printf 'net.ipv6.icmp.echo_ignore_all = 1\n' >>"$file"; fi
-    chmod 0644 "$file"
+    {
+        printf 'net.ipv4.icmp_echo_ignore_all = 1\n'
+        if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then printf 'net.ipv6.icmp.echo_ignore_all = 1\n'; fi
+    } | write_config "$file"
     apply_sysctl "$file"
     if [[ -e /proc/sys/net/ipv6/conf/all/disable_ipv6 && $(sysctl -n net.ipv6.conf.all.disable_ipv6) == 0 && ! -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then
         warn 'This kernel does not expose the IPv6 echo setting; only IPv4 ping was blocked.'
@@ -638,12 +731,18 @@ if [[ $ping == y ]]; then
 fi
 if [[ $ban == y ]]; then
     existing_jail=n
-    if command -v fail2ban-client >/dev/null && fail2ban-client status sshd >/dev/null 2>&1; then existing_jail=y; fi
+    jail=/etc/fail2ban/jail.d/90-tg-web-guard.local
+    # Package installation can start a default jail before we write ours.
+    if [[ ! -e $state_dir/pending-jail ]] && command -v fail2ban-client >/dev/null && fail2ban-client status sshd >/dev/null 2>&1; then
+        existing_jail=y
+    elif [[ ! -e $jail ]]; then
+        touch "$state_dir/pending-jail"
+    fi
     ensure_packages fail2ban python3-systemd iptables
     require_commands fail2ban-client
-    if [[ $existing_jail == n && ! -e /etc/fail2ban/jail.d/90-tg-web-guard.local ]]; then
+    if [[ $existing_jail == n && ! -e $jail ]]; then
         ports=$(IFS=,; printf '%s' "${ssh_ports[*]}")
-        cat >/etc/fail2ban/jail.d/90-tg-web-guard.local <<JAIL
+        write_config "$jail" <<JAIL
 [sshd]
 enabled = true
 backend = systemd
@@ -653,32 +752,45 @@ findtime = 10m
 bantime = 1h
 JAIL
         if ! fail2ban-client -t >"$work/command.log" 2>&1; then
-            rm -f /etc/fail2ban/jail.d/90-tg-web-guard.local
+            cat "$work/command.log" >>"$log"
+            rm -f -- "$jail"
             die 'Fail2Ban configuration rejected; change removed.'
         fi
     elif [[ $existing_jail == y ]]; then
         warn 'Existing SSH jail preserved.'
     fi
     run systemctl enable --now fail2ban.service
+    for ((i=0;i<10;i++)); do
+        if fail2ban-client ping >/dev/null 2>&1; then break; fi
+        sleep 1
+    done
+    run fail2ban-client ping
     if [[ $existing_jail == n ]]; then
         run fail2ban-client -t
         run fail2ban-client reload
     fi
     run fail2ban-client status sshd
+    rm -f -- "$state_dir/pending-jail"
     ok 'Fail2Ban'
 fi
 if [[ $ssh == y ]]; then
     file=/etc/ssh/sshd_config.d/00-tg-web-guard.conf
+    effective=$(/usr/sbin/sshd -T) || die 'Cannot read current SSH settings.'
+    tries=$(awk '$1=="maxauthtries" {print $2}' <<<"$effective")
+    grace=$(awk '$1=="logingracetime" {print $2}' <<<"$effective")
+    [[ $tries =~ ^[0-9]+$ && $grace =~ ^[0-9]+$ ]] || die 'Cannot determine current SSH limits.'
+    if ((tries > 4)); then tries=4; fi
+    if ((grace == 0 || grace > 45)); then grace=45; fi
+    printf 'MaxAuthTries %s\nLoginGraceTime %s\nPermitEmptyPasswords no\n' "$tries" "$grace" >"$work/ssh.conf"
     new_ssh_file=n
     if [[ -e $file ]]; then
-        cmp -s "$file" <(printf 'MaxAuthTries 4\nLoginGraceTime 45\nPermitEmptyPasswords no\n') || die 'Existing SSH hardening file differs; inspect it manually.'
+        cmp -s "$file" "$work/ssh.conf" || die 'Existing SSH hardening file differs; inspect it manually.'
     else
         new_ssh_file=y
-        printf 'MaxAuthTries 4\nLoginGraceTime 45\nPermitEmptyPasswords no\n' >"$file"
+        write_config "$file" <"$work/ssh.conf"
     fi
-    chmod 0644 "$file"
     effective=$(/usr/sbin/sshd -T 2>/dev/null) || effective=''
-    if ! /usr/sbin/sshd -t || ! grep -Fxq 'maxauthtries 4' <<<"$effective" || ! grep -Fxq 'logingracetime 45' <<<"$effective" || ! grep -Fxq 'permitemptypasswords no' <<<"$effective" || ! systemctl reload ssh.service; then
+    if ! /usr/sbin/sshd -t || ! grep -Fxq "maxauthtries $tries" <<<"$effective" || ! grep -Fxq "logingracetime $grace" <<<"$effective" || ! grep -Fxq 'permitemptypasswords no' <<<"$effective" || ! systemctl reload ssh.service; then
         if [[ $new_ssh_file == y ]]; then
             rm -f "$file"
             systemctl reload ssh.service || true
@@ -691,8 +803,7 @@ fi
 if [[ $updates == y ]]; then
     ensure_packages unattended-upgrades
     require_commands unattended-upgrade
-    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >/etc/apt/apt.conf.d/90-tg-web-guard-periodic
-    cat >/etc/apt/apt.conf.d/99-tg-web-guard-security <<'APT'
+    cat >"$work/security.conf" <<'APT'
 #clear Unattended-Upgrade::Allowed-Origins;
 #clear Unattended-Upgrade::Origins-Pattern;
 Unattended-Upgrade::Automatic-Reboot "false";
@@ -701,49 +812,56 @@ Unattended-Upgrade::Remove-New-Unused-Dependencies "false";
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";
 APT
     if [[ $ID == ubuntu ]]; then
-        printf '%s\n' 'Unattended-Upgrade::Allowed-Origins { "${distro_id}:${distro_codename}-security"; };' >>/etc/apt/apt.conf.d/99-tg-web-guard-security
+        printf '%s\n' 'Unattended-Upgrade::Allowed-Origins { "${distro_id}:${distro_codename}-security"; };' >>"$work/security.conf"
     else
-        printf '%s\n' 'Unattended-Upgrade::Origins-Pattern { "origin=Debian,codename=${distro_codename}-security,label=Debian-Security"; "origin=Debian,codename=${distro_codename},label=Debian-Security"; };' >>/etc/apt/apt.conf.d/99-tg-web-guard-security
+        printf '%s\n' 'Unattended-Upgrade::Origins-Pattern { "origin=Debian,codename=${distro_codename}-security,label=Debian-Security"; "origin=Debian,codename=${distro_codename},label=Debian-Security"; };' >>"$work/security.conf"
     fi
+    write_config /etc/apt/apt.conf.d/99-tg-web-guard-security <"$work/security.conf"
+    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' | write_config /etc/apt/apt.conf.d/90-tg-web-guard-periodic
 fi
 
-if [[ $tidy == y ]]; then
-    printf 'Cleaning up system...\n'
-    cleanup_ok=y
-    cleanup_apt=(apt-get -o DPkg::Lock::Timeout=120 -o APT::Get::Remove=true -o APT::Get::Assume-No=false -o APT::Get::Purge=false -o APT::Get::AutomaticRemove=false)
-    if "${cleanup_apt[@]}" -s autoremove >"$work/autoremove.plan" 2>&1; then
-        protected=n
+# Let APT keep the dependencies of protected packages as well. Never
+# remove a hand-picked subset of a transaction or change manual marks.
+protected_package() {
+    [[ ${checked_packages[$1]:-} != keep ]] || return 0
+    case $1 in
+        linux-libc-dev|libc6-dev|libssl-dev|zlib1g-dev|libgcc-*-dev|libstdc++-*-dev) return 1;;
+        linux-*|grub*|shim*|cloud-init*|openssh-*|systemd*|libsystemd*|udev|libudev*|libc6*|libssl*|libgcc*|libstdc++*|libpam*|libnss*|libcap*|zlib*|bash|sudo|apt|dpkg|ca-certificates|curl|tar|gzip|util-linux|nftables|iptables|ufw|fail2ban|unattended-upgrades) return 0;;
+        *) return 1;;
+    esac
+}
+remove_unused() {
+    local pass action pkg name pattern
+    local -a candidates protected
+    local -a apt_cmd=(apt-get -o DPkg::Lock::Timeout=120 -o APT::Get::Remove=true -o APT::Get::Assume-No=false -o APT::Get::Purge=false -o APT::Get::AutomaticRemove=false)
+    for pass in 1 2; do
+        "${apt_cmd[@]}" -s autoremove >"$work/autoremove.plan" 2>&1 || return 1
         candidates=()
+        protected=()
         while read -r action pkg _; do
             case $action in
-                Inst|Conf|Purg) protected=y; break;;
+                Inst|Conf|Purg) warn "Unexpected APT action: $action $pkg"; return 1;;
                 Remv) ;;
                 *) continue;;
             esac
-            [[ $pkg =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]] || { protected=y; break; }
-            candidates+=("$pkg")
-            pkg=${pkg%%:*}
-            if [[ -v checked_packages[$pkg] ]]; then protected=y; break; fi
-            case $pkg in
-                linux-*|openssh-*|systemd*|libsystemd*|udev|libudev*|libc6*|libssl*|libgcc*|libstdc++*|libpam*|libnss*|libcap*|zlib*|bash|apt|dpkg|ca-certificates|curl|tar|gzip|util-linux|nftables|iptables|ufw|fail2ban|unattended-upgrades)
-                    protected=y; break;;
-            esac
-        done <"$work/autoremove.plan"
-        if [[ $protected == y ]]; then
-            warn 'Protected packages in cleanup plan. Skipping package removal.'
-            cleanup_ok=n
-        elif ((${#candidates[@]})); then
-            : >"$work/removal.expected"
-            for pkg in "${candidates[@]}"; do
-                record=$(dpkg-query -W -f='${Package} ${Version} ${Architecture}\n' "$pkg" 2>/dev/null) || { protected=y; break; }
-                if [[ -z $record || $record == *$'\n'* ]]; then protected=y; break; fi
-                printf '%s\n' "$record" >>"$work/removal.expected"
-            done
-            if [[ $protected == y ]]; then
-                warn 'Cannot verify package identities. Skipping package removal.'
-                cleanup_ok=n
+            [[ $pkg =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]] || return 1
+            name=${pkg%%:*}
+            if protected_package "$name"; then
+                protected+=("$name")
+                pattern=${name//+/[+]}; pattern=${pattern//./[.]}
+                apt_cmd+=(-o "APT::NeverAutoRemove::=^$pattern$")
             else
-                cat >"$work/removal-guard" <<'PY'
+                candidates+=("$pkg")
+            fi
+        done <"$work/autoremove.plan"
+        if ((${#protected[@]} == 0)); then break; fi
+        warn "Keeping protected packages: ${protected[*]}"
+        if ((pass == 2)); then return 1; fi
+    done
+    if ((${#candidates[@]} == 0)); then return 0; fi
+    dpkg-query -W -f='${Package} ${Version} ${Architecture}\n' "${candidates[@]}" >"$work/removal.expected" 2>>"$log" || return 1
+    [[ $(wc -l <"$work/removal.expected") == "${#candidates[@]}" ]] || return 1
+    cat >"$work/removal-guard" <<'PY' || return 1
 #!/usr/bin/python3 -I
 from collections import Counter
 from pathlib import Path
@@ -770,27 +888,35 @@ for line in lines[start:]:
 if not expected or actual != expected:
     abort()
 PY
-                chmod 0700 "$work/removal-guard"
-                printf 'Removing unused packages: %s\n' "${candidates[*]}"
-                if ! "${cleanup_apt[@]}" \
-                    -o "DPkg::Pre-Install-Pkgs::=$work/removal-guard" \
-                    -o "DPkg::Tools::Options::$work/removal-guard::Version=3" \
-                    -y autoremove >"$work/command.log" 2>&1; then
-                    cat "$work/command.log" >>"$log"
-                    warn 'Package removal cancelled or failed. Continuing with cache cleanup.'
-                    cleanup_ok=n
-                fi
-            fi
-        fi
+    chmod 0700 "$work/removal-guard" || return 1
+    printf 'Removing unused packages: %s\n' "${candidates[*]}"
+    "${apt_cmd[@]}" -o "DPkg::Pre-Install-Pkgs::=$work/removal-guard" \
+        -o "DPkg::Tools::Options::$work/removal-guard::Version=3" \
+        -y autoremove >>"$log" 2>&1
+}
+
+if [[ $tidy == y ]]; then
+    printf 'Cleaning up system...\n'
+    if ! remove_unused; then
+        if [[ -f $work/autoremove.plan ]]; then cat "$work/autoremove.plan" >>"$log"; fi
+        warn 'Package removal skipped or failed. Check the diagnostic log.'
+        keep_log=y
+        run apt-get check
+    fi
+    if apt-get -o DPkg::Lock::Timeout=120 clean >>"$log" 2>&1; then
+        ok 'APT cache cleaned'
     else
-        warn 'Could not verify unused packages. Skipping package removal.'
-        cleanup_ok=n
-    fi
-    if ! apt-get -o DPkg::Lock::Timeout=120 clean >"$work/command.log" 2>&1; then
         warn 'APT cache cleanup failed.'
-        cleanup_ok=n
+        keep_log=y
     fi
-    if [[ $cleanup_ok == y ]]; then ok 'System cleanup'; else warn 'System cleanup partially completed.'; fi
+    if apt-get -o APT::Get::Remove=true -s autoremove >"$work/remaining" 2>&1; then
+        remaining=$(awk '$1 == "Remv" {print $2}' "$work/remaining" | paste -sd ' ' -)
+        if [[ -n $remaining ]]; then warn "APT still lists unused packages: $remaining"; else ok 'No unused APT packages remain'; fi
+    else
+        cat "$work/remaining" >>"$log"
+        warn 'Could not verify remaining packages.'
+        keep_log=y
+    fi
 fi
 
 if [[ $updates == y ]]; then
@@ -814,17 +940,16 @@ for ((i=0;i<30;i++)); do
 done
 [[ $ready == y ]] || die 'HTTPS verification failed; check DNS, provider firewall and Caddy logs.'
 cmp -s "$work/site/index.html" "$work/site-response" || die 'Landing page response differs from index.html.'
-for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service refresh-mtproxy-config.timer; do
+for service in "${proxy_units[@]}"; do
     active "$service" || die "$service is not active."
     systemctl is-enabled --quiet "$service" || die "$service is not enabled at boot."
 done
-if [[ $ufw_mode != none ]]; then
-    ufw status | grep '^Status: active$' >/dev/null || die 'Firewall is no longer active.'
-fi
+if [[ $ufw_mode != none ]]; then check_ufw; fi
 if [[ $ban == y ]]; then active fail2ban.service && systemctl is-enabled --quiet fail2ban.service || die 'Fail2Ban is not enabled and active.'; fi
 ok 'TLS certificate'
 ok 'Landing page'
 nft -n list chain inet tproxy_backend local_backend >"$work/backend.rules" || die 'Backend firewall rule missing.'
+grep -Eq 'type filter hook input ' "$work/backend.rules" || die 'Backend firewall chain is not attached to input.'
 grep -Eq 'iifname != "lo" tcp dport \{ 2398, 8888 \} drop' "$work/backend.rules" || die 'Backend firewall rule not verified.'
 [[ $(stat -c '%u:%a' /etc/tproxy-server/profiles.json) == 0:400 ]] || die 'Unexpected proxy credential file permissions.'
 [[ $(stat -c '%u:%a' /etc/mtproxy/mtproxy.env) == 0:640 ]] || die 'Unexpected MTProxy credential file permissions.'
@@ -833,6 +958,6 @@ if [[ $ufw_mode == new ]]; then verify_sysctl "$network_file"; fi
 if [[ $ping == y ]]; then verify_sysctl /etc/sysctl.d/90-tg-web-guard-ping.conf; fi
 ok 'Service checks'
 warn 'Local checks passed. Test Telegram from another network.'
-rm -f -- "$state"
+rm -f -- "$state_dir/pending-jail" "$state"
 printf '\n%sInstallation complete.%s\nDomain: %s\nPort: 443\n\nProxy link:\nhttps://t.me/webproxy?server=%s&secret=%s\n' "$green" "$reset" "$domain" "$domain" "$secret"
 printf '\nUse a WEB Proxy-compatible Telegram client. Keep the link private.\n'
