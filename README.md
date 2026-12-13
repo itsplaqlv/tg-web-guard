@@ -2,7 +2,7 @@
 
 A minimal Telegram WEB Proxy installer with optional server hardening.
 
-**Status:** Tested on a live VPS. Installation, proxy connectivity and service startup after reboot verified. Other supported OS versions and long-term stability are not yet verified.
+**Status:** Tested on Debian 13 (live VPS). Installation, proxy connectivity and service startup after reboot verified. Other supported OS versions and long-term stability are not yet verified.
 
 ## Requirements
 
