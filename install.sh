@@ -133,6 +133,52 @@ check_firewall_listeners() {
         [[ $known == y ]] || die "Other listener detected ($proto $addr). Re-run with firewall disabled."
     done <<<"$current"
 }
+sync_ufw_sysctl() {
+    local file=$1 ufw_sysctl
+    ufw_sysctl=$(unset IPT_SYSCTL; source /etc/default/ufw; printf '%s' "${IPT_SYSCTL:-}")
+    [[ -z $ufw_sysctl || -f $ufw_sysctl ]] || die 'UFW sysctl configuration not found.'
+    if [[ -n $ufw_sysctl ]]; then
+        run python3 - "$ufw_sysctl" "$file" <<'PY'
+import os
+import pathlib
+import stat
+import sys
+import tempfile
+
+path = pathlib.Path(sys.argv[1]).resolve(strict=True)
+info = path.stat()
+if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
+    raise RuntimeError("Untrusted UFW sysctl configuration")
+keys = {}
+for line in pathlib.Path(sys.argv[2]).read_text().splitlines():
+    key, value = line.split("=", 1)
+    keys[key.strip()] = value.strip()
+original = path.read_text()
+lines = []
+for line in original.splitlines(keepends=True):
+    key, sep, _ = line.partition("=")
+    key = key.strip().lstrip("-").strip().replace("/", ".")
+    if sep and key in keys:
+        continue
+    lines.append(line)
+updated = "".join(lines)
+if updated and not updated.endswith("\n"):
+    updated += "\n"
+updated += "".join(f"{key.replace('.', '/')}={value}\n" for key, value in keys.items())
+if updated != original:
+    fd, temp = tempfile.mkstemp(prefix=".tg-web-guard-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as out:
+            os.fchown(out.fileno(), info.st_uid, info.st_gid)
+            os.fchmod(out.fileno(), stat.S_IMODE(info.st_mode))
+            out.write(updated)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+PY
+    fi
+}
 check_resources() {
     local disk memory sync
     disk=$(df -Pk / | awk 'NR==2 {print $4}')
@@ -255,7 +301,7 @@ if [[ $upgrade == y ]]; then
     warn 'Updates may restart services. No automatic reboot.'
 fi
 warn 'Provider firewall: allow SSH and TCP 80/443 only.'
-warn 'Existing firewall rules preserved; backend protection added.'
+warn 'Existing firewall rules retained; backend rules added.'
 if [[ $retry_upstream == y ]]; then warn 'Resuming the pending upstream installation; proxy services may restart.'; fi
 ask 'Proceed' n || { printf 'Cancelled.\n'; exit 0; }
 
@@ -341,6 +387,12 @@ if [[ $ban == y ]]; then
     ((${#ssh_ports[@]})) || die 'Cannot identify SSH ports for Fail2Ban.'
     [[ $resume == y || ! -e /etc/fail2ban/jail.d/90-tg-web-guard.local ]] || die 'Fail2Ban configuration already exists.'
 fi
+if [[ $updates == y && $resume == n && ( -e /etc/apt/apt.conf.d/90-tg-web-guard-periodic || -e /etc/apt/apt.conf.d/99-tg-web-guard-security ) ]]; then
+    die 'Existing security update configuration; inspect manually.'
+fi
+if [[ $ping == y && $resume == n && -e /etc/sysctl.d/90-tg-web-guard-ping.conf ]]; then
+    die 'Existing ping configuration; inspect manually.'
+fi
 if [[ $upgrade == y ]]; then
     printf 'Updating system packages...\n'
     run apt-get upgrade -y --with-new-pkgs --no-remove
@@ -372,8 +424,8 @@ fi
 if [[ $ufw_mode != none ]]; then
     if [[ $ufw_mode == existing ]]; then
         ensure_packages ufw
-    fi
-    if [[ $ufw_mode == new ]]; then
+        require_commands ufw
+    else
         rules=$(nft list ruleset) || die 'Cannot inspect nftables after dependency installation.'
         [[ -z $rules ]] || die 'Existing nftables rules detected after dependency installation.'
         if active nftables.service || systemctl is-enabled --quiet nftables.service; then
@@ -425,6 +477,7 @@ if [[ $ufw_mode != none ]]; then
             fi
         } >"$network_file"
         chmod 0644 "$network_file"
+        sync_ufw_sysctl "$network_file"
         run sysctl -p "$network_file"
         ok 'Network hardening'
     fi
@@ -475,52 +528,10 @@ ok 'WEB Proxy'
 
 if [[ $ping == y ]]; then
     file=/etc/sysctl.d/90-tg-web-guard-ping.conf
-    [[ $resume == y || ! -e $file ]] || die 'Existing ping configuration; inspect manually.'
     printf 'net.ipv4.icmp_echo_ignore_all = 1\n' >"$file"
     if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then printf 'net.ipv6.icmp.echo_ignore_all = 1\n' >>"$file"; fi
     chmod 0644 "$file"
-    ufw_sysctl=$(unset IPT_SYSCTL; source /etc/default/ufw; printf '%s' "${IPT_SYSCTL:-}")
-    if [[ -n $ufw_sysctl && -s $ufw_sysctl ]]; then
-        run python3 - "$ufw_sysctl" "$file" <<'PY'
-import os
-import pathlib
-import stat
-import sys
-import tempfile
-
-path = pathlib.Path(sys.argv[1]).resolve(strict=True)
-info = path.stat()
-if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
-    raise RuntimeError("Untrusted UFW sysctl configuration")
-keys = {}
-for line in pathlib.Path(sys.argv[2]).read_text().splitlines():
-    key, value = line.split("=", 1)
-    keys[key.strip()] = value.strip()
-original = path.read_text()
-lines = []
-for line in original.splitlines(keepends=True):
-    key, sep, _ = line.partition("=")
-    key = key.strip().lstrip("-").strip().replace("/", ".")
-    if sep and key in keys:
-        continue
-    lines.append(line)
-updated = "".join(lines)
-if updated and not updated.endswith("\n"):
-    updated += "\n"
-updated += "".join(f"{key.replace('.', '/')}={value}\n" for key, value in keys.items())
-if updated != original:
-    fd, temp = tempfile.mkstemp(prefix=".tg-web-guard-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as out:
-            os.fchown(out.fileno(), info.st_uid, info.st_gid)
-            os.fchmod(out.fileno(), stat.S_IMODE(info.st_mode))
-            out.write(updated)
-        os.replace(temp, path)
-    finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
-PY
-    fi
+    sync_ufw_sysctl "$file"
     run sysctl -p "$file"
     [[ $(sysctl -n net.ipv4.icmp_echo_ignore_all) == 1 ]] || die 'IPv4 ping setting not applied.'
     if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then
@@ -584,9 +595,6 @@ if [[ $ssh == y ]]; then
     ok 'SSH hardening (authentication methods unchanged)'
 fi
 if [[ $updates == y ]]; then
-    if [[ $resume == n && ( -e /etc/apt/apt.conf.d/90-tg-web-guard-periodic || -e /etc/apt/apt.conf.d/99-tg-web-guard-security ) ]]; then
-        die 'Existing security update configuration; inspect manually.'
-    fi
     ensure_packages unattended-upgrades
     require_commands unattended-upgrade
     printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >/etc/apt/apt.conf.d/90-tg-web-guard-periodic
@@ -677,22 +685,27 @@ for ((i=0;i<30;i++)); do
 done
 [[ $ready == y ]] || die 'HTTPS verification failed; check DNS, provider firewall and Caddy logs.'
 cmp -s "$work/site/index.html" "$work/site-response" || die 'Landing page response differs from index.html.'
-for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service; do active "$service" || die "$service is not active."; done
-active refresh-mtproxy-config.timer || die 'MTProxy refresh timer is not active.'
+for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service refresh-mtproxy-config.timer; do
+    active "$service" || die "$service is not active."
+    systemctl is-enabled --quiet "$service" || die "$service is not enabled at boot."
+done
 if [[ $ufw_mode != none ]]; then
     ufw status | grep '^Status: active$' >/dev/null || die 'Firewall is no longer active.'
 fi
 if [[ $ban == y ]]; then active fail2ban.service && systemctl is-enabled --quiet fail2ban.service || die 'Fail2Ban is not enabled and active.'; fi
 ok 'TLS certificate'
 ok 'Landing page'
-for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service refresh-mtproxy-config.timer; do
-    systemctl is-enabled --quiet "$service" || die "$service is not enabled at boot."
-done
 nft -n list chain inet tproxy_backend local_backend >"$work/backend.rules" || die 'Backend firewall rule missing.'
 grep -Eq 'iifname != "lo" tcp dport \{ 2398, 8888 \} drop' "$work/backend.rules" || die 'Backend firewall rule not verified.'
 [[ $(stat -c '%u:%a' /etc/tproxy-server/profiles.json) == 0:400 ]] || die 'Unexpected proxy credential file permissions.'
 [[ $(stat -c '%u:%a' /etc/mtproxy/mtproxy.env) == 0:640 ]] || die 'Unexpected MTProxy credential file permissions.'
 ok 'Secret file permissions'
+if [[ $ping == y ]]; then
+    [[ $(sysctl -n net.ipv4.icmp_echo_ignore_all) == 1 ]] || die 'IPv4 ping blocking was reset.'
+    if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then
+        [[ $(sysctl -n net.ipv6.icmp.echo_ignore_all) == 1 ]] || die 'IPv6 ping blocking was reset.'
+    fi
+fi
 ok 'Service checks'
 warn 'Local checks passed. Test Telegram from another network.'
 rm -f -- "$state"
