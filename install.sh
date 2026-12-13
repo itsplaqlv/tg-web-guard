@@ -659,18 +659,53 @@ if [[ $tidy == y ]]; then
             warn 'Protected packages in cleanup plan. Skipping package removal.'
             cleanup_ok=n
         elif ((${#candidates[@]})); then
-            printf '%s\n' "${candidates[@]}" | sort -u >"$work/removal.expected"
-            if "${cleanup_apt[@]}" -s remove -- "${candidates[@]}" >"$work/removal.plan" 2>&1 &&
-                ! grep -Eq '^(Inst|Conf|Purg) ' "$work/removal.plan" &&
-                awk '$1=="Remv" {print $2}' "$work/removal.plan" | sort -u | cmp -s "$work/removal.expected" -; then
+            : >"$work/removal.expected"
+            for pkg in "${candidates[@]}"; do
+                record=$(dpkg-query -W -f='${Package} ${Version} ${Architecture}\n' "$pkg" 2>/dev/null) || { protected=y; break; }
+                if [[ -z $record || $record == *$'\n'* ]]; then protected=y; break; fi
+                printf '%s\n' "$record" >>"$work/removal.expected"
+            done
+            if [[ $protected == y ]]; then
+                warn 'Cannot verify package identities. Skipping package removal.'
+                cleanup_ok=n
+            else
+                cat >"$work/removal-guard" <<'PY'
+#!/usr/bin/python3 -I
+from collections import Counter
+from pathlib import Path
+import sys
+
+def abort():
+    raise SystemExit("APT removal plan changed; refusing package changes.")
+
+lines = sys.stdin.read().splitlines()
+if not lines or lines[0] != "VERSION 3":
+    abort()
+try:
+    start = lines.index("", 1) + 1
+except ValueError:
+    abort()
+expected = Counter(Path(__file__).with_name("removal.expected").read_text().splitlines())
+actual = Counter()
+for line in lines[start:]:
+    fields = line.split()
+    if len(fields) != 9 or fields[-1] != "**REMOVE**" or fields[5] != "-":
+        abort()
+    name = fields[0].split(":", 1)[0]
+    actual[f"{name} {fields[1]} {fields[2]}"] += 1
+if not expected or actual != expected:
+    abort()
+PY
+                chmod 0700 "$work/removal-guard"
                 printf 'Removing unused packages: %s\n' "${candidates[*]}"
-                if ! "${cleanup_apt[@]}" -y remove -- "${candidates[@]}" >"$work/command.log" 2>&1; then
-                    warn 'Package removal failed. Continuing with cache cleanup.'
+                if ! "${cleanup_apt[@]}" \
+                    -o "DPkg::Pre-Install-Pkgs::=$work/removal-guard" \
+                    -o "DPkg::Tools::Options::$work/removal-guard::Version=3" \
+                    -y autoremove >"$work/command.log" 2>&1; then
+                    cat "$work/command.log" >>"$log"
+                    warn 'Package removal cancelled or failed. Continuing with cache cleanup.'
                     cleanup_ok=n
                 fi
-            else
-                warn 'Package removal plan changed. Skipping package removal.'
-                cleanup_ok=n
             fi
         fi
     else
