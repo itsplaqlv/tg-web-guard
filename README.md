@@ -30,16 +30,6 @@ The installer prints a private Telegram proxy link after local checks pass.
 - Public landing page from `index.html`
 - Optional UFW, ping blocking, Fail2Ban, SSH hardening and security updates
 
-
-Uses a pinned revision of [tproxy-server](https://github.com/telegramdesktop/tproxy-server).
-Requires a WEB Proxy-compatible Telegram client; the public link handler may not yet be supported.
-Existing proxy/web-server deployments and conflicting ports are rejected.
-Existing UFW rules are preserved; other firewalls and VPN configurations require manual review.
-A new firewall requires confirmation from a second SSH session.
-SSH hardening does not disable password or root authentication.
-Ping blocking applies to the host, including VPN interfaces; IPv6 depends on kernel support.
-The DNS check uses a public IP lookup. No project telemetry is collected.
-
 ## License
 
 MIT for the installer. Upstream components and the supplied website retain their respective rights.
