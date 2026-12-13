@@ -67,7 +67,7 @@ ensure_packages() {
     if ((${#missing[@]})); then
         printf 'Installing dependencies: %s\n' "${missing[*]}"
         if [[ $apt_ready == n ]]; then
-            run apt-get update
+            run apt-get -o APT::Update::Error-Mode=any update
             apt_ready=y
         fi
         run apt-get install -y --no-install-recommends "${missing[@]}"
@@ -109,12 +109,16 @@ field 'Domain'; domain=${REPLY,,}
 [[ ${#domain} -le 253 && $domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die 'Enter a lowercase DNS hostname without https:// or a path.'
 field 'ACME email'; email=$REPLY
 [[ $email =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die 'Enter a valid contact email.'
-firewall=n; ping=n; ban=n; ssh=n; updates=n
+firewall=n; ping=n; ban=n; ssh=n; updates=n; upgrade=n
+if ask 'Update system packages' y; then upgrade=y; fi
 if ask 'Configure firewall' y; then firewall=y; if ask 'Block ping requests' n; then ping=y; fi; fi
 if ask 'Enable Fail2Ban' y; then ban=y; fi
 if ask 'Enable SSH hardening' n; then ssh=y; fi
 if ask 'Enable security updates' y; then updates=y; fi
 
+if [[ $upgrade == y ]]; then
+    warn 'System updates may restart existing services. No automatic reboot will be requested.'
+fi
 warn 'Allow TCP 80/443 and your SSH port in the provider firewall; do not expose backend ports.'
 warn 'Existing non-UFW rules are not modified; upstream always installs its local backend firewall.'
 ask 'Proceed' n || { printf 'Cancelled.\n'; exit 0; }
@@ -126,6 +130,18 @@ ensure_packages iproute2 util-linux procps
 require_commands ss ip flock sysctl systemd-run
 exec 9>/run/lock/tg-web-guard.lock
 flock -n 9 || die 'Another installation is running.'
+if [[ $upgrade == y ]]; then
+    printf 'Updating system packages...\n'
+    if [[ $apt_ready == n ]]; then
+        run apt-get -o APT::Update::Error-Mode=any update
+        apt_ready=y
+    fi
+    run apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade -y
+    ok 'System packages'
+    if [[ -e /run/reboot-required ]]; then
+        warn 'A reboot is required to finish system updates. Reboot manually when convenient.'
+    fi
+fi
 if [[ $firewall == y ]]; then
     ensure_packages iptables
     require_commands iptables-save ip6tables-save
