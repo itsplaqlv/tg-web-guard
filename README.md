@@ -6,17 +6,17 @@ A minimal Telegram WEB Proxy installer with optional server hardening.
 
 ## Requirements
 
-- Ubuntu 22.04+ or Debian 12+ (x86_64, systemd)
+- Clean, dedicated VPS running Ubuntu 22.04+ or Debian 12+ (x86_64, systemd)
 - Root access and an interactive SSH terminal
 - A dedicated domain pointing directly to the server's public IPv4
 - At least 2 GiB free disk space on / (1 GiB RAM plus swap recommended)
 - An ACME contact email
 - Free TCP ports 80, 443, 2398, 8080, 8081 and 8888; no conflicting UDP listeners
-- Provider firewall allowing TCP 80/443 and SSH; backend ports must stay private
+- Provider firewall allowing TCP 80/443 and SSH; TCP 2398, 8080, 8081 and 8888 must remain private
 
 ## Installation
 
-Run as root in an interactive SSH terminal. Review the [bootstrap script](bootstrap.sh) and [installer](install.sh) before running:
+Run as root in an interactive SSH terminal. Public repository access is required. Review the [bootstrap script](bootstrap.sh) and [installer](install.sh) before running:
 
 ```bash
 apt-get update && apt-get install -y curl ca-certificates && \
@@ -24,7 +24,8 @@ bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/itsplaqlv/tg-w
 ```
 
 Enter your domain and email, select security options, and confirm.
-The installer prints a private Telegram proxy link after local checks pass. A WEB Proxy-compatible Telegram client is required; the public link handler may not yet be supported.
+If a new UFW firewall is enabled, confirm access from a second SSH session.
+The installer prints a private Telegram proxy link after local checks pass. Test it from another network. A WEB Proxy-compatible Telegram client is required; the public link handler may not yet be supported.
 
 If a later step fails after the proxy was installed, resume with:
 
@@ -32,7 +33,7 @@ If a later step fails after the proxy was installed, resume with:
 bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash -s -- --resume'
 ```
 
-Failures inside the upstream installer require manual repair. Diagnostic logs are saved under `/var/log/tg-web-guard/`.
+Resume with the original domain. Unfinished upstream installations or saved rules after firewall cancellation may require manual repair. Diagnostic logs are saved under `/var/log/tg-web-guard/`.
 
 ## Custom landing page
 
