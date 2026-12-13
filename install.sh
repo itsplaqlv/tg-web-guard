@@ -505,6 +505,21 @@ else
 run git clone --quiet --no-checkout https://github.com/telegramdesktop/tproxy-server.git "$work/upstream"
 run git -C "$work/upstream" checkout --quiet --detach "$UPSTREAM"
 [[ $(git -C "$work/upstream" rev-parse HEAD) == "$UPSTREAM" ]] || die 'Upstream revision mismatch.'
+run python3 -I - "$work/upstream/deploy" <<'PY'
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+patches = [["install.sh","apt-get update\napt-get install -y --no-install-recommends ca-certificates curl nftables\n",""],["install-mtproxy.sh","apt-get update\napt-get install -y --no-install-recommends ca-certificates curl build-essential iproute2 libssl-dev util-linux zlib1g-dev\n",""],["install.sh","caddy_version=2.11.4","caddy_version=2.11.9"],["install.sh","caddy_checksum=8220d1f013b6f27510247b2360c9e0ca9f018feebd82515f07635318b34ff9777ccc8fd0b6e6f2486ce3a33fe389fbb7db12d05baa474f4587509fb4f5ebf1c9","caddy_checksum=5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb"],["install.sh","sha512sum \"$caddy_archive\"","sha256sum \"$caddy_archive\""],["install.sh","install -m 0755 \"$caddy_directory/caddy\" /usr/local/bin/caddy","install -m 0755 \"$caddy_directory/caddy\" /usr/local/bin/caddy\ntest \"$( /usr/local/bin/caddy version | awk '{print $1}' )\" = \"v${caddy_version}\"\nACME_EMAIL=\"$email\" TPROXY_HOSTNAME=\"$hostname\" TPROXY_SITE_ROOT=/srv/tproxy-site /usr/local/bin/caddy adapt --config \"$repository/deploy/Caddyfile\" --adapter caddyfile >/dev/null"],["install.sh","go_binary=\nif command -v go >/dev/null 2>&1; then\n\tgo_minor=\"$(go env GOVERSION | sed -E 's/^go1\\.([0-9]+).*/\\1/')\"\n\tif [[ \"$go_minor\" =~ ^[0-9]+$ ]] && [[ \"$go_minor\" -ge 20 ]]; then\n\t\tgo_binary=\"$(command -v go)\"\n\tfi\nfi","go_binary="],["install.sh","go_version=1.26.5","go_version=1.26.12"],["install.sh","go_checksum=5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053","go_checksum=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f"],["install.sh","(cd \"$repository\" && \"$go_binary\" test ./...)","test \"$(\"$go_binary\" env GOVERSION)\" = \"go${go_version}\"\n(cd \"$repository\" && \"$go_binary\" test ./...)"]]
+for name, old, new in patches:
+    path = root / name
+    source = path.read_text()
+    if source.count(old) != 1:
+        raise SystemExit(f"Unexpected upstream source: {name}")
+    path.write_text(source.replace(old, new, 1))
+PY
+run bash -n "$work/upstream/deploy/install.sh"
+run bash -n "$work/upstream/deploy/install-mtproxy.sh"
 mkdir -m 0755 "$work/site"
 install -m 0644 "$root/index.html" "$work/site/index.html"
 if [[ $retry_upstream == n ]]; then
@@ -526,7 +541,7 @@ else
     fi
 fi
 printf 'Installing WEB Proxy (this may take a few minutes)...\n'
-if ! printf '%s\n' "$secret" | env GOCACHE="$work/go-cache" GOMODCACHE="$work/go-modcache" GOPATH="$work/go-path" bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
+if ! printf '%s\n' "$secret" | env GOTOOLCHAIN=local GOCACHE="$work/go-cache" GOMODCACHE="$work/go-modcache" GOPATH="$work/go-path" bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
     sed -f <(printf 's/%s/[REDACTED]/g\n' "$secret") "$work/upstream.log" >>"$log"
     die 'Upstream installation failed. Inspect the diagnostic log and retry with --resume.'
 fi
