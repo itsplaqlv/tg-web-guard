@@ -6,6 +6,7 @@ export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 UPSTREAM=c8adb8b7c6b7fc46c12ae3acb68be9070c26a8e8
 work=''
 rollback=''
+ufw_backup=''
 log=''
 resume=n
 retry_upstream=n
@@ -25,12 +26,16 @@ die() {
 cleanup() {
     local rc=$?
     trap - EXIT
-    if [[ -n $rollback ]]; then
+    if [[ -n $ufw_backup ]]; then
         if ufw --force disable >/dev/null 2>&1; then
-            systemctl stop "$rollback.timer" >/dev/null 2>&1 || true
-            warn 'New firewall disabled. Saved UFW rules remain; inspect them before retrying.'
+            if [[ -n $rollback ]]; then systemctl stop "$rollback.timer" >/dev/null 2>&1 || true; fi
+            if cp -a "$ufw_backup/ufw/." /etc/ufw/ && cp -a "$ufw_backup/default-ufw" /etc/default/ufw; then
+                warn 'New firewall disabled; original UFW configuration restored.'
+            else
+                warn 'Could not restore UFW configuration; inspect it before retrying.'
+            fi
         else
-            warn 'Could not disable the new firewall; the rollback timer was left active.'
+            warn 'Could not disable the new firewall; the rollback timer was left active if scheduled.'
         fi
     fi
     [[ -z $work ]] || rm -rf -- "$work"
@@ -89,13 +94,13 @@ ensure_packages() {
     for pkg in "$@"; do
         [[ -v checked_packages[$pkg] ]] || pending+=("$pkg")
     done
-    if (("${#pending[@]}")); then
+    if ((${#pending[@]})); then
         if [[ $apt_ready == n ]]; then
             run apt-get -o APT::Update::Error-Mode=any update
             apt_ready=y
         fi
         printf 'Checking dependencies: %s\n' "${pending[*]}"
-        run apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install -y --no-remove --no-install-recommends "${pending[@]}"
+        run apt-get install -y --no-remove --no-install-recommends "${pending[@]}"
         for pkg in "${pending[@]}"; do
             package_installed "$pkg" || die "Dependency not installed: $pkg."
             checked_packages[$pkg]=1
@@ -238,6 +243,14 @@ ask 'Proceed' n || { printf 'Cancelled.\n'; exit 0; }
 work=$(mktemp -d /tmp/tg-web-guard.XXXXXXXX)
 install -d -m 0700 /var/log/tg-web-guard
 log=$(mktemp /var/log/tg-web-guard/install.XXXXXXXX.log)
+cat >"$work/apt.conf" <<'APT'
+DPkg::Lock::Timeout "120";
+Acquire::Retries "3";
+APT::Update::Error-Mode "any";
+APT::Get::Remove "false";
+Dpkg::Options { "--force-confdef"; "--force-confold"; };
+APT
+export APT_CONFIG="$work/apt.conf"
 check_resources
 ensure_packages iproute2 util-linux procps ca-certificates curl dnsutils python3
 require_commands ss ip flock sysctl systemd-run dig curl python3
@@ -270,6 +283,9 @@ ufw_mode=none
 if [[ $firewall == y ]]; then
     if command -v ufw >/dev/null && ufw status | grep -q '^Status: active$'; then
         ufw_mode=existing
+        if active nftables.service || systemctl is-enabled --quiet nftables.service; then
+            die 'UFW and nftables.service are both configured. Resolve the firewall conflict manually.'
+        fi
         warn 'Existing UFW rules and default policies will be preserved.'
     else
         ufw_mode=new
@@ -294,8 +310,6 @@ if [[ $firewall == y ]]; then
         if command -v nft >/dev/null; then
             rules=$(nft list ruleset) || die 'Cannot inspect nftables.'
             [[ -z $rules ]] || die 'Existing nftables rules detected. Configure them manually.'
-        elif [[ -e /etc/nftables.conf ]]; then
-            die 'Existing nftables configuration detected. Configure it manually.'
         fi
         if command -v ufw >/dev/null; then
             added=$(ufw show added) || die 'Cannot inspect UFW.'
@@ -319,7 +333,7 @@ if [[ $upgrade == y ]]; then
         run apt-get -o APT::Update::Error-Mode=any update
         apt_ready=y
     fi
-    run apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade -y --with-new-pkgs --no-remove
+    run apt-get upgrade -y --with-new-pkgs --no-remove
     run apt-get check
     ok 'System packages'
     if [[ -e /run/reboot-required ]]; then
@@ -333,9 +347,6 @@ if [[ $resume == n ]]; then
     fi
 fi
 ensure_packages ca-certificates curl git openssl dnsutils nftables build-essential libssl-dev zlib1g-dev
-if [[ $ufw_mode == new ]]; then ensure_packages ufw; fi
-if [[ $ban == y ]]; then ensure_packages fail2ban python3-systemd iptables; fi
-if [[ $updates == y ]]; then ensure_packages unattended-upgrades; fi
 require_commands curl git openssl dig nft make gcc tar sha256sum sha512sum
 run apt-get check
 held=$(apt-mark showhold)
@@ -349,6 +360,9 @@ if [[ $resume == n ]]; then
 fi
 
 if [[ $ufw_mode != none ]]; then
+    if [[ $ufw_mode == existing ]]; then
+        ensure_packages ufw
+    fi
     if [[ $ufw_mode == new ]]; then
         rules=$(nft list ruleset) || die 'Cannot inspect nftables after dependency installation.'
         [[ -z $rules ]] || die 'Existing nftables rules detected after dependency installation.'
@@ -358,6 +372,10 @@ if [[ $ufw_mode != none ]]; then
         ensure_packages ufw
         require_commands ufw
         grep -Eq '^IPV6=yes$' /etc/default/ufw || die 'UFW IPv6 support is not enabled.'
+        mkdir -m 0700 "$work/ufw-before"
+        cp -a /etc/ufw "$work/ufw-before/ufw"
+        cp -a /etc/default/ufw "$work/ufw-before/default-ufw"
+        ufw_backup="$work/ufw-before"
         run ufw default deny incoming
         run ufw default allow outgoing
         for p in "${ssh_ports[@]}"; do run ufw allow "$p/tcp"; done
@@ -373,8 +391,9 @@ if [[ $ufw_mode != none ]]; then
         ask 'New SSH session works' n || die 'Firewall activation cancelled.'
         systemctl is-active --quiet "$rollback.timer" || die 'Firewall confirmation timed out.'
         systemctl stop "$rollback.timer"
-        rollback=''
         ufw status | grep -q '^Status: active$' || die 'Firewall is not active.'
+        rollback=''
+        ufw_backup=''
     fi
     ok 'Firewall'
     if [[ $ufw_mode == new ]]; then
@@ -462,6 +481,7 @@ fi
 if [[ $ban == y ]]; then
     existing_jail=n
     if command -v fail2ban-client >/dev/null && fail2ban-client status sshd >/dev/null 2>&1; then existing_jail=y; fi
+    ensure_packages fail2ban python3-systemd iptables
     require_commands fail2ban-client
     if [[ $existing_jail == n && ! -e /etc/fail2ban/jail.d/90-tg-web-guard.local ]]; then
         ports=$(IFS=,; printf '%s' "${ssh_ports[*]}")
@@ -514,6 +534,7 @@ if [[ $updates == y ]]; then
     if [[ $resume == n && ( -e /etc/apt/apt.conf.d/90-tg-web-guard-periodic || -e /etc/apt/apt.conf.d/99-tg-web-guard-security ) ]]; then
         die 'Existing security update configuration; inspect manually.'
     fi
+    ensure_packages unattended-upgrades
     require_commands unattended-upgrade
     printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >/etc/apt/apt.conf.d/90-tg-web-guard-periodic
     cat >/etc/apt/apt.conf.d/99-tg-web-guard-security <<'APT'
