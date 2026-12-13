@@ -58,7 +58,7 @@ Your proxy link remains unchanged.
 - System preflight, DNS verification and retry
 - Automatic installation and updates of required APT packages
 - Optional system package upgrade without package removals
-- Optional APT cache cleanup without package removals
+- Optional APT cleanup with guarded, user-confirmed removal of unused packages; shell history and system logs are preserved
 - WEB Proxy, automatic TLS and service startup
 - Public landing page from `index.html`
 - Optional UFW, network hardening on dedicated hosts, ping blocking, Fail2Ban, SSH hardening and security updates
