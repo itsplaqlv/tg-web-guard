@@ -1,19 +1,23 @@
 # TG WEB GUARD
 
+**English** · [Русский](README.ru.md)
+
 Install [Telegram WEB Proxy](https://github.com/telegramdesktop/tproxy-server) with HTTPS and optional server protection.
 
 ## Requirements
 
 - Clean, dedicated VPS running Debian 12+ or Ubuntu 22.04+ (x86_64, systemd).
 - Root access via SSH.
-- At least 2 GiB free disk space on `/`. Recommended: 1 GiB RAM plus swap.
-- Domain pointing to the server's public IPv4 address. Any AAAA records must point to working IPv6 addresses on the server.
-- Email address for TLS certificates.
-- SSH and TCP ports 80 and 443 allowed in the provider firewall. Keep ports 2398, 8080, 8081 and 8888 private. All six proxy ports must be free, including UDP.
+- At least 2 GiB free disk space on `/` and 768 MiB on an executable `/var/tmp` or `/tmp`. Recommended: at least 1 GiB RAM plus swap.
+- Domain name and email address for TLS certificates.
+
+Create a DNS A record pointing to the server's public IPv4 address. If you have AAAA records, they must point to working IPv6 addresses on the server. DNS must resolve directly to the server.
+
+Allow your SSH port and TCP ports 80 and 443 in the provider firewall. Keep ports 2398, 8080, 8081 and 8888 private. All six proxy ports must be free (TCP and UDP).
 
 ## Installation
 
-Review [bootstrap.sh](bootstrap.sh) and [install.sh](install.sh). Connect via SSH as `root` and run the entire block.
+Review [bootstrap.sh](bootstrap.sh) and [install.sh](install.sh). Connect via SSH as `root` (for example, `ssh root@SERVER_IP`) and run the entire block. Missing basic dependencies are installed before the setup prompts.
 
 ```bash
 bash -c '
@@ -28,33 +32,35 @@ s=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-ti
 '
 ```
 
-Enter your domain and email, select the options and confirm. Press Enter to accept the default answer.
-
-When enabling a new firewall, keep the current SSH session open and confirm a second connection within 3 minutes.
-
-Keep the generated proxy link private. Check the connection from another network using a WEB Proxy-compatible Telegram client.
+1. Enter your domain (`Domain`, without `https://` or a path) and email (`ACME email`).
+2. Select the options. Enter `Y` for yes, `N` for no, or press Enter to accept the default.
+3. Enter `Y` at `Proceed` to start the installation.
+4. If enabling a new firewall, keep the current SSH session open. Open a second SSH connection and confirm `Second SSH session connected` within 3 minutes, only after it succeeds.
+5. Save the private proxy link and open it in a WEB Proxy-compatible Telegram client. Check the connection from another network.
 
 ## Options
+
+Defaults for a fresh installation:
 
 | Option | Default |
 | --- | --- |
 | Update system packages | Yes |
-| Configure UFW | Yes |
-| Block ping | Yes, with UFW |
+| Configure firewall (UFW) | Yes |
+| Block ping requests | Yes, with UFW |
 | Enable Fail2Ban | Yes |
 | Enable SSH hardening | No |
 | Enable security updates | Yes |
-| Clean up unused packages and APT cache | Yes |
+| Remove unused APT packages and clear the package cache | Yes |
 
-Fail2Ban requires the Universe repository on Ubuntu.
+Fail2Ban requires the Universe repository on Ubuntu. SSH hardening limits login attempts and login time and prohibits empty passwords. It does not change the enabled authentication methods.
 
 Cleanup checks the APT removal plan and protects the running kernel and critical packages. Unused build tools and obsolete kernels may be removed. Some unused packages may remain.
 
-The installer does not clear shell history or system logs. No automatic reboot.
+The installer does not clear shell history or system logs. System updates may require a manual reboot.
 
 ## Landing page
 
-Replace `/srv/tproxy-site/index.html` with your own readable, self-contained HTML file. Run as `root`:
+Use SFTP (for example, WinSCP) to replace `/srv/tproxy-site/index.html` with your own readable, self-contained HTML file. Then run as `root`:
 
 ```bash
 systemctl restart tproxy-server.service
@@ -64,13 +70,13 @@ The proxy link stays the same. Identical landing pages can make servers easier t
 
 ## Recovery
 
-To resume an interrupted installation with saved progress, run as `root`:
+If an interrupted installation has saved progress, run as `root`:
 
 ```bash
 bash -c 's=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh) && [[ -n $s ]] && bash -n <<<"$s" && bash -s -- --resume <<<"$s"'
 ```
 
-The domain and secret are retained. Select the installation options again. Damaged or conflicting configurations may require manual repair.
+The domain and secret are retained. Select the options again. Defaults may differ from a fresh installation. Selecting No does not undo changes already made. Damaged or conflicting configurations may require manual repair.
 
 Diagnostic logs: `/var/log/tg-web-guard/`.
 
