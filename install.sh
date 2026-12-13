@@ -179,6 +179,17 @@ if updated != original:
 PY
     fi
 }
+verify_sysctl() {
+    local key separator value
+    while read -r key separator value; do
+        [[ $separator == = && $(sysctl -n "$key") == "$value" ]] || die "Sysctl setting not applied: $key."
+    done <"$1"
+}
+apply_sysctl() {
+    sync_ufw_sysctl "$1"
+    run sysctl -p "$1"
+    verify_sysctl "$1"
+}
 check_resources() {
     local disk memory sync
     disk=$(df -Pk / | awk 'NR==2 {print $4}')
@@ -477,8 +488,7 @@ if [[ $ufw_mode != none ]]; then
             fi
         } >"$network_file"
         chmod 0644 "$network_file"
-        sync_ufw_sysctl "$network_file"
-        run sysctl -p "$network_file"
+        apply_sysctl "$network_file"
         ok 'Network hardening'
     fi
 fi
@@ -531,12 +541,7 @@ if [[ $ping == y ]]; then
     printf 'net.ipv4.icmp_echo_ignore_all = 1\n' >"$file"
     if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then printf 'net.ipv6.icmp.echo_ignore_all = 1\n' >>"$file"; fi
     chmod 0644 "$file"
-    sync_ufw_sysctl "$file"
-    run sysctl -p "$file"
-    [[ $(sysctl -n net.ipv4.icmp_echo_ignore_all) == 1 ]] || die 'IPv4 ping setting not applied.'
-    if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then
-        [[ $(sysctl -n net.ipv6.icmp.echo_ignore_all) == 1 ]] || die 'IPv6 ping setting not applied.'
-    fi
+    apply_sysctl "$file"
     if [[ -e /proc/sys/net/ipv6/conf/all/disable_ipv6 && $(sysctl -n net.ipv6.conf.all.disable_ipv6) == 0 && ! -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then
         warn 'This kernel does not expose the IPv6 echo setting; only IPv4 ping was blocked.'
     fi
@@ -700,12 +705,8 @@ grep -Eq 'iifname != "lo" tcp dport \{ 2398, 8888 \} drop' "$work/backend.rules"
 [[ $(stat -c '%u:%a' /etc/tproxy-server/profiles.json) == 0:400 ]] || die 'Unexpected proxy credential file permissions.'
 [[ $(stat -c '%u:%a' /etc/mtproxy/mtproxy.env) == 0:640 ]] || die 'Unexpected MTProxy credential file permissions.'
 ok 'Secret file permissions'
-if [[ $ping == y ]]; then
-    [[ $(sysctl -n net.ipv4.icmp_echo_ignore_all) == 1 ]] || die 'IPv4 ping blocking was reset.'
-    if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then
-        [[ $(sysctl -n net.ipv6.icmp.echo_ignore_all) == 1 ]] || die 'IPv6 ping blocking was reset.'
-    fi
-fi
+if [[ $ufw_mode == new ]]; then verify_sysctl "$network_file"; fi
+if [[ $ping == y ]]; then verify_sysctl /etc/sysctl.d/90-tg-web-guard-ping.conf; fi
 ok 'Service checks'
 warn 'Local checks passed. Test Telegram from another network.'
 rm -f -- "$state"
