@@ -19,7 +19,7 @@ A minimal Telegram WEB Proxy installer with optional server hardening.
 Run as root in an interactive SSH terminal. Public repository access is required. Review the [bootstrap script](bootstrap.sh) and [installer](install.sh) before running:
 
 ```bash
-apt-get -o APT::Update::Error-Mode=any update && apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove curl ca-certificates && \
+apt-get -o APT::Update::Error-Mode=any update && apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove curl ca-certificates tar gzip util-linux && \
 bash -o pipefail -c 'curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash'
 ```
 
