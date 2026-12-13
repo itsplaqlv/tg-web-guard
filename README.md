@@ -17,7 +17,7 @@ Allow your SSH port and TCP ports 80 and 443 in the provider firewall. Keep port
 
 ## Installation
 
-Review [bootstrap.sh](bootstrap.sh) and [install.sh](install.sh). Connect via SSH as `root` (for example, `ssh root@SERVER_IP`) and run the entire block. Missing basic dependencies are installed before the setup prompts. The command downloads the current `main` branch.
+Review [bootstrap.sh](bootstrap.sh) and [install.sh](install.sh). Connect via SSH as `root` (for example, `ssh root@SERVER_IP`) and run the entire block. Missing basic dependencies are installed before the setup prompts. The command installs the fixed [v1.0 release](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0). The `main` branch contains stable releases; development takes place in `dev`.
 
 ```bash
 bash -c '
@@ -27,7 +27,7 @@ if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove --no-install-recommends curl ca-certificates &&
     update-ca-certificates || exit 1
 fi
-s=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh) &&
+s=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/v1.0/bootstrap.sh) &&
 [[ -n $s ]] && bash -n <<<"$s" && bash -s <<<"$s"
 '
 ```
@@ -73,10 +73,10 @@ The proxy link stays the same.
 
 ## Recovery
 
-If an interrupted installation has saved progress, run as `root`:
+If an interrupted v1.0 installation has saved progress, run as `root`:
 
 ```bash
-bash -c 's=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh) && [[ -n $s ]] && bash -n <<<"$s" && bash -s -- --resume <<<"$s"'
+bash -c 's=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/v1.0/bootstrap.sh) && [[ -n $s ]] && bash -n <<<"$s" && bash -s -- --resume <<<"$s"'
 ```
 
 The domain and secret are retained. Select the options again. Defaults may differ from a fresh installation. Selecting No does not undo changes already made. Damaged or conflicting configurations may require manual repair.

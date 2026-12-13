@@ -21,13 +21,14 @@ bootstrap() (
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
     if ! curl -fsSL --connect-timeout 15 --max-time 180 --retry 2 --proto '=https' --proto-redir '=https' \
-        https://github.com/itsplaqlv/tg-web-guard/archive/refs/heads/main.tar.gz \
+        https://github.com/itsplaqlv/tg-web-guard/archive/refs/tags/v1.0.tar.gz \
         -o "$work/source.tar.gz"; then
         printf '[ERROR] Could not download TG WEB GUARD.\n' >&2
         exit 1
     fi
-    tar -xzf "$work/source.tar.gz" -C "$work" --no-same-owner --no-same-permissions
-    source_dir="$work/tg-web-guard-main"
+    source_dir="$work/source"
+    mkdir -m 0700 "$source_dir"
+    tar -xzf "$work/source.tar.gz" -C "$source_dir" --strip-components=1 --no-same-owner --no-same-permissions
     if [[ ! -f $source_dir/install.sh || ! -f $source_dir/index.html ]]; then
         printf '[ERROR] Installation files are missing.\n' >&2
         exit 1
