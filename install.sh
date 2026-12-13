@@ -8,6 +8,7 @@ work=''
 rollback=''
 log=''
 resume=n
+retry_upstream=n
 state=/var/lib/tg-web-guard/pending-domain
 if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
     green=$'\033[32m'; yellow=$'\033[33m'; red=$'\033[31m'; reset=$'\033[0m'
@@ -76,7 +77,7 @@ run() {
 }
 
 apt_ready=n
-required_packages=()
+declare -A checked_packages=()
 package_installed() {
     local status
     status=$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) || return 1
@@ -84,22 +85,22 @@ package_installed() {
 }
 ensure_packages() {
     local pkg
-    local -a missing=()
-    required_packages+=("$@")
+    local -a pending=()
     for pkg in "$@"; do
-        if ! package_installed "$pkg"; then missing+=("$pkg"); fi
+        [[ -v checked_packages[$pkg] ]] || pending+=("$pkg")
     done
-    if ((${#missing[@]})); then
-        printf 'Installing dependencies: %s\n' "${missing[*]}"
+    if (("${#pending[@]}")); then
         if [[ $apt_ready == n ]]; then
             run apt-get -o APT::Update::Error-Mode=any update
             apt_ready=y
         fi
-        run apt-get install -y --no-install-recommends "${missing[@]}"
+        printf 'Checking dependencies: %s\n' "${pending[*]}"
+        run apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install -y --no-remove --no-install-recommends "${pending[@]}"
+        for pkg in "${pending[@]}"; do
+            package_installed "$pkg" || die "Dependency not installed: $pkg."
+            checked_packages[$pkg]=1
+        done
     fi
-    for pkg in "$@"; do
-        package_installed "$pkg" || die "Dependency not installed: $pkg."
-    done
 }
 require_commands() {
     local cmd
@@ -168,12 +169,19 @@ flock -n 9 || die 'Another installation is running.'
 if [[ $# -eq 1 ]]; then
     [[ $1 == --resume ]] || die 'Usage: bash install.sh [--resume]'
     [[ -f $state && ! -L $state && $(stat -c '%u:%a' "$state") == 0:600 ]] || die 'No trusted pending installation found.'
+    mapfile -t pending <"$state"
+    case ${#pending[@]} in
+        1) ;;
+        3) retry_upstream=y;;
+        *) die 'Invalid pending installation state.';;
+    esac
     resume=y
 fi
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 [[ -f $root/index.html && -r $root/index.html ]] || die 'index.html must be next to install.sh.'
 
 if [[ $resume == n ]]; then
+[[ ! -e $state && ! -L $state ]] || die 'A pending installation exists. Use --resume.'
 for path in /etc/caddy /usr/local/bin/caddy /etc/systemd/system/caddy.service /etc/tproxy-server /etc/mtproxy /opt/MTProxy /srv/tproxy-site /usr/local/bin/tproxy-server; do
     [[ ! -e $path && ! -L $path ]] || die "Existing $path; use a clean proxy host or integrate manually."
 done
@@ -181,17 +189,30 @@ for service in caddy.service nginx.service apache2.service mtproxy.service tprox
     ! active "$service" || die "$service is already active."
 done
 fi
-field 'Domain'; domain=${REPLY,,}
-[[ ${#domain} -le 253 && $domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die 'Enter a lowercase DNS hostname without https:// or a path.'
 if [[ $resume == y ]]; then
-    [[ $(cat "$state") == "$domain" ]] || die 'Resume requires the original domain.'
-    [[ -f /etc/tproxy-server/config.json && -f /etc/tproxy-server/profiles.json && -f /srv/tproxy-site/index.html ]] || die 'Pending proxy configuration is incomplete.'
-    for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service; do
-        active "$service" || die "Cannot resume: $service is not active. Repair the service first."
-    done
+    domain=${pending[0]}
+    printf 'Domain: %s\n' "$domain"
+    if [[ $retry_upstream == y ]]; then
+        email=${pending[1]}
+        secret=${pending[2]}
+        [[ $secret =~ ^[0-9a-f]{32}$ ]] || die 'Invalid pending secret.'
+        for service in nginx.service apache2.service; do
+            ! active "$service" || die "$service is already active."
+        done
+    else
+        [[ -f /etc/tproxy-server/config.json && -f /etc/tproxy-server/profiles.json && -f /srv/tproxy-site/index.html ]] || die 'Pending proxy configuration is incomplete.'
+        for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service; do
+            active "$service" || die "Cannot resume: $service is not active. Repair the service first."
+        done
+    fi
+else
+    field 'Domain'; domain=${REPLY,,}
+    field 'ACME email'; email=$REPLY
 fi
-field 'ACME email'; email=$REPLY
-[[ $email =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die 'Enter a valid contact email.'
+[[ ${#domain} -le 253 && $domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die 'Enter a DNS hostname without https:// or a path.'
+if [[ $resume == n || $retry_upstream == y ]]; then
+    [[ $email =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die 'Enter a valid contact email.'
+fi
 firewall=n; ping=n; ban=n; ssh=n; updates=n; upgrade=n; tidy=n
 upgrade_default=y
 [[ $resume == n ]] || upgrade_default=n
@@ -211,6 +232,7 @@ if [[ $upgrade == y ]]; then
 fi
 warn 'Allow TCP 80/443 and your SSH port in the provider firewall; do not expose backend ports.'
 warn 'Existing non-UFW rules are not modified; upstream always installs its local backend firewall.'
+if [[ $retry_upstream == y ]]; then warn 'Resuming the pending upstream installation; proxy services may restart.'; fi
 ask 'Proceed' n || { printf 'Cancelled.\n'; exit 0; }
 
 work=$(mktemp -d /tmp/tg-web-guard.XXXXXXXX)
@@ -297,7 +319,8 @@ if [[ $upgrade == y ]]; then
         run apt-get -o APT::Update::Error-Mode=any update
         apt_ready=y
     fi
-    run apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade -y
+    run apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade -y --with-new-pkgs --no-remove
+    run apt-get check
     ok 'System packages'
     if [[ -e /run/reboot-required ]]; then
         warn 'A reboot is required to finish system updates. Reboot manually when convenient.'
@@ -310,7 +333,13 @@ if [[ $resume == n ]]; then
     fi
 fi
 ensure_packages ca-certificates curl git openssl dnsutils nftables build-essential libssl-dev zlib1g-dev
+if [[ $ufw_mode == new ]]; then ensure_packages ufw; fi
+if [[ $ban == y ]]; then ensure_packages fail2ban python3-systemd iptables; fi
+if [[ $updates == y ]]; then ensure_packages unattended-upgrades; fi
 require_commands curl git openssl dig nft make gcc tar sha256sum sha512sum
+run apt-get check
+held=$(apt-mark showhold)
+if [[ -n $held ]]; then warn 'APT package holds are preserved; held packages may not be updated.'; fi
 ok 'Dependencies'
 if [[ $resume == n ]]; then
     tables=$(nft list tables) || die 'Cannot inspect backend firewall tables.'
@@ -371,7 +400,7 @@ if [[ $ufw_mode != none ]]; then
     fi
 fi
 
-if [[ $resume == y ]]; then
+if [[ $resume == y && $retry_upstream == n ]]; then
     secret=$(python3 -c 'import json,sys; c=json.load(open("/etc/tproxy-server/config.json")); assert c["public_hostname"]==sys.argv[1] and not c.get("base_path"); print(json.load(open("/etc/tproxy-server/profiles.json"))["profiles"][0]["secret"])' "$domain") || die 'Could not verify existing proxy configuration.'
     [[ $secret =~ ^[0-9a-f]{32}$ ]] || die 'Invalid existing proxy secret.'
     mkdir -m 0755 "$work/site"
@@ -385,15 +414,32 @@ run git -C "$work/upstream" checkout --quiet --detach "$UPSTREAM"
 [[ $(git -C "$work/upstream" rev-parse HEAD) == "$UPSTREAM" ]] || die 'Upstream revision mismatch.'
 mkdir -m 0755 "$work/site"
 install -m 0644 "$root/index.html" "$work/site/index.html"
-secret=$(openssl rand -hex 16)
+if [[ $retry_upstream == n ]]; then
+    secret=$(openssl rand -hex 16)
+    install -d -m 0700 /var/lib/tg-web-guard
+    pending_tmp=$(mktemp /var/lib/tg-web-guard/pending.XXXXXXXX)
+    printf '%s\n%s\n%s\n' "$domain" "$email" "$secret" >"$pending_tmp"
+    mv -T -- "$pending_tmp" "$state"
+else
+    if [[ -e /etc/tproxy-server/config.json ]]; then
+        python3 -c 'import json,sys; c=json.load(open("/etc/tproxy-server/config.json")); assert c["public_hostname"] == sys.argv[1] and not c.get("base_path")' "$domain" || die 'Existing proxy configuration differs from pending state.'
+    fi
+    if [[ -e /etc/tproxy-server/profiles.json ]]; then
+        existing_secret=$(python3 -c 'import json; print(json.load(open("/etc/tproxy-server/profiles.json"))["profiles"][0]["secret"])') || die 'Existing proxy credentials could not be read.'
+        [[ $existing_secret == "$secret" ]] || die 'Existing proxy secret differs from pending state.'
+    fi
+    if [[ -f /srv/tproxy-site/index.html ]]; then
+        install -m 0644 /srv/tproxy-site/index.html "$work/site/index.html"
+    fi
+fi
 printf 'Installing WEB Proxy (this may take a few minutes)...\n'
 if ! printf '%s\n' "$secret" | bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
     sed -f <(printf 's/%s/[REDACTED]/g\n' "$secret") "$work/upstream.log" >>"$log"
-    die 'Upstream installation failed. Inspect the diagnostic log; partial upstream installs require manual repair.'
+    die 'Upstream installation failed. Inspect the diagnostic log and retry with --resume.'
 fi
-install -d -m 0700 /var/lib/tg-web-guard
-printf '%s\n' "$domain" >"$state"
-chmod 0600 "$state"
+pending_tmp=$(mktemp /var/lib/tg-web-guard/pending.XXXXXXXX)
+printf '%s\n' "$domain" >"$pending_tmp"
+mv -T -- "$pending_tmp" "$state"
 fi
 ok 'WEB Proxy'
 
@@ -416,7 +462,6 @@ fi
 if [[ $ban == y ]]; then
     existing_jail=n
     if command -v fail2ban-client >/dev/null && fail2ban-client status sshd >/dev/null 2>&1; then existing_jail=y; fi
-    ensure_packages fail2ban python3-systemd iptables
     require_commands fail2ban-client
     if [[ $existing_jail == n && ! -e /etc/fail2ban/jail.d/90-tg-web-guard.local ]]; then
         ports=$(IFS=,; printf '%s' "${ssh_ports[*]}")
@@ -469,7 +514,6 @@ if [[ $updates == y ]]; then
     if [[ $resume == n && ( -e /etc/apt/apt.conf.d/90-tg-web-guard-periodic || -e /etc/apt/apt.conf.d/99-tg-web-guard-security ) ]]; then
         die 'Existing security update configuration; inspect manually.'
     fi
-    ensure_packages unattended-upgrades
     require_commands unattended-upgrade
     printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >/etc/apt/apt.conf.d/90-tg-web-guard-periodic
     cat >/etc/apt/apt.conf.d/99-tg-web-guard-security <<'APT'
@@ -486,37 +530,11 @@ fi
 
 if [[ $tidy == y ]]; then
     printf 'Cleaning up system...\n'
-    cleanup_ok=y
-    if apt-get -s autoremove >"$work/autoremove.plan" 2>&1; then
-        protected=n
-        while read -r action pkg _; do
-            [[ $action == Remv || $action == Purg ]] || continue
-            pkg=${pkg%%:*}
-            for required in "${required_packages[@]}" openssh-server systemd bash apt dpkg libc6 libgcc-s1 zlib1g libssl3 libssl3t64 ufw fail2ban unattended-upgrades; do
-                if [[ $pkg == "$required" ]]; then
-                    warn "Autoremove would remove required package: $pkg. Skipping package removal."
-                    protected=y
-                    break
-                fi
-            done
-        done <"$work/autoremove.plan"
-        if [[ $protected == n ]] && grep -Eq '^(Remv|Purg) ' "$work/autoremove.plan"; then
-            if ! apt-get -o APT::Get::Assume-Yes=false -o APT::Get::Assume-No=false autoremove <&3; then
-                warn 'Package removal cancelled or failed. Continuing with cache cleanup.'
-                cleanup_ok=n
-            fi
-        elif [[ $protected == y ]]; then
-            cleanup_ok=n
-        fi
+    if apt-get -o DPkg::Lock::Timeout=120 clean >"$work/command.log" 2>&1; then
+        ok 'System cleanup'
     else
-        warn 'Could not check unused packages. Skipping package removal.'
-        cleanup_ok=n
+        warn 'APT cache cleanup failed. No packages were removed.'
     fi
-    if ! apt-get clean >"$work/command.log" 2>&1; then
-        warn 'APT cache cleanup failed.'
-        cleanup_ok=n
-    fi
-    if [[ $cleanup_ok == y ]]; then ok 'System cleanup'; else warn 'System cleanup partially completed.'; fi
 fi
 
 if [[ $updates == y ]]; then
