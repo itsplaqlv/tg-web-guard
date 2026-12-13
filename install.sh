@@ -16,7 +16,11 @@ else
 fi
 ok() { printf '%s[OK]%s %s\n' "$green" "$reset" "$*"; }
 warn() { printf '%s[!]%s %s\n' "$yellow" "$reset" "$*" >&2; }
-die() { printf '%s[ERROR]%s %s\n' "$red" "$reset" "$*" >&2; exit 1; }
+die() {
+    printf '%s[ERROR]%s %s\n' "$red" "$reset" "$*" >&2
+    if [[ -n $log ]]; then printf '[ERROR] %s\n' "$*" >>"$log"; fi
+    exit 1
+}
 cleanup() {
     local rc=$?
     trap - EXIT
@@ -182,7 +186,9 @@ fi
 field 'ACME email'; email=$REPLY
 [[ $email =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die 'Enter a valid contact email.'
 firewall=n; ping=n; ban=n; ssh=n; updates=n; upgrade=n; tidy=n
-if ask 'Update system packages' y; then upgrade=y; fi
+upgrade_default=y
+[[ $resume == n ]] || upgrade_default=n
+if ask 'Update system packages' "$upgrade_default"; then upgrade=y; fi
 if ask 'Configure firewall' y; then firewall=y; if ask 'Block ping requests' y; then ping=y; fi; fi
 if ask 'Enable Fail2Ban' y; then ban=y; fi
 if ask 'Enable SSH hardening' n; then ssh=y; fi
@@ -380,6 +386,10 @@ if [[ $ping == y ]]; then
     if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then printf 'net.ipv6.icmp.echo_ignore_all = 1\n' >>"$file"; fi
     chmod 0644 "$file"
     run sysctl -p "$file"
+    [[ $(sysctl -n net.ipv4.icmp_echo_ignore_all) == 1 ]] || die 'IPv4 ping setting not applied.'
+    if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then
+        [[ $(sysctl -n net.ipv6.icmp.echo_ignore_all) == 1 ]] || die 'IPv6 ping setting not applied.'
+    fi
     if [[ -e /proc/sys/net/ipv6/conf/all/disable_ipv6 && $(sysctl -n net.ipv6.conf.all.disable_ipv6) == 0 && ! -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then
         warn 'This kernel does not expose the IPv6 echo setting; only IPv4 ping was blocked.'
     fi
@@ -504,7 +514,7 @@ ok 'Landing page'
 for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service refresh-mtproxy-config.timer; do
     systemctl is-enabled --quiet "$service" || die "$service is not enabled at boot."
 done
-nft list chain inet tproxy_backend local_backend >"$work/backend.rules" || die 'Backend firewall rule missing.'
+nft -n list chain inet tproxy_backend local_backend >"$work/backend.rules" || die 'Backend firewall rule missing.'
 grep -Eq 'tcp dport \{ 2398, 8888 \} drop' "$work/backend.rules" || die 'Backend firewall rule not verified.'
 [[ $(stat -c '%u:%a' /etc/tproxy-server/profiles.json) == 0:400 ]] || die 'Unexpected proxy credential file permissions.'
 [[ $(stat -c '%u:%a' /etc/mtproxy/mtproxy.env) == 0:640 ]] || die 'Unexpected MTProxy credential file permissions.'
