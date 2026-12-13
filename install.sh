@@ -479,6 +479,48 @@ if [[ $ping == y ]]; then
     printf 'net.ipv4.icmp_echo_ignore_all = 1\n' >"$file"
     if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then printf 'net.ipv6.icmp.echo_ignore_all = 1\n' >>"$file"; fi
     chmod 0644 "$file"
+    ufw_sysctl=$(unset IPT_SYSCTL; source /etc/default/ufw; printf '%s' "${IPT_SYSCTL:-}")
+    if [[ -n $ufw_sysctl && -s $ufw_sysctl ]]; then
+        run python3 - "$ufw_sysctl" "$file" <<'PY'
+import os
+import pathlib
+import stat
+import sys
+import tempfile
+
+path = pathlib.Path(sys.argv[1]).resolve(strict=True)
+info = path.stat()
+if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
+    raise RuntimeError("Untrusted UFW sysctl configuration")
+keys = {}
+for line in pathlib.Path(sys.argv[2]).read_text().splitlines():
+    key, value = line.split("=", 1)
+    keys[key.strip()] = value.strip()
+original = path.read_text()
+lines = []
+for line in original.splitlines(keepends=True):
+    key, sep, _ = line.partition("=")
+    key = key.strip().lstrip("-").strip().replace("/", ".")
+    if sep and key in keys:
+        continue
+    lines.append(line)
+updated = "".join(lines)
+if updated and not updated.endswith("\n"):
+    updated += "\n"
+updated += "".join(f"{key.replace('.', '/')}={value}\n" for key, value in keys.items())
+if updated != original:
+    fd, temp = tempfile.mkstemp(prefix=".tg-web-guard-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as out:
+            os.fchown(out.fileno(), info.st_uid, info.st_gid)
+            os.fchmod(out.fileno(), stat.S_IMODE(info.st_mode))
+            out.write(updated)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+PY
+    fi
     run sysctl -p "$file"
     [[ $(sysctl -n net.ipv4.icmp_echo_ignore_all) == 1 ]] || die 'IPv4 ping setting not applied.'
     if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then
