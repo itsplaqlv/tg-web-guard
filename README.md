@@ -41,7 +41,7 @@ If an installation fails after a pending state is saved, resume with:
 bash -c 's=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh) && [[ -n $s ]] && bash -n <<<"$s" && bash -s -- --resume <<<"$s"'
 ```
 
-Run as root. The original domain and secret are retained. Conflicting configurations may require manual repair. Failure logs: `/var/log/tg-web-guard/`.
+Run as root. The original domain and secret are retained once the recovery state is saved. Conflicting or damaged configurations may require manual repair. Failure logs: `/var/log/tg-web-guard/`.
 
 ## Custom landing page
 
@@ -69,7 +69,7 @@ Your proxy link remains unchanged.
 - Optional OS upgrades, unattended security updates and guarded automatic APT cleanup
 - Shell history, system logs and user files are preserved
 
-Upstream binaries are pinned by the [Telegram WEB Proxy installer](https://github.com/telegramdesktop/tproxy-server). OS security updates do not update these binaries. Review upstream releases and security fixes separately.
+Based on the pinned [Telegram WEB Proxy installer](https://github.com/telegramdesktop/tproxy-server). New installations use Caddy 2.11.9 and Go 1.26.12 with verified release checksums. OS security updates do not upgrade upstream binaries; existing installations are not automatically upgraded.
 
 ## License
 
