@@ -2,7 +2,7 @@
 
 A minimal Telegram WEB Proxy installer with optional server hardening.
 
-**Status:** Experimental. Syntax checked; not yet tested on a live VPS.
+**Status:** Experimental. Not yet tested on a live VPS.
 
 ## Requirements
 
@@ -19,21 +19,21 @@ A minimal Telegram WEB Proxy installer with optional server hardening.
 Run as root in an interactive SSH terminal. Public repository access is required. Review the [bootstrap script](bootstrap.sh) and [installer](install.sh) before running:
 
 ```bash
-apt-get update && apt-get install -y curl ca-certificates && \
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash'
+apt-get -o APT::Update::Error-Mode=any update && apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove curl ca-certificates && \
+bash -o pipefail -c 'curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash'
 ```
 
 Enter your domain and email, select security options, and confirm.
 If a new UFW firewall is enabled, confirm access from a second SSH session.
 The installer prints a private Telegram proxy link after local checks pass. Test it from another network. A WEB Proxy-compatible Telegram client is required; the public link handler may not yet be supported.
 
-If a later step fails after the proxy was installed, resume with:
+If an installation fails after a pending state is saved, resume with:
 
 ```bash
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash -s -- --resume'
+bash -o pipefail -c 'curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash -s -- --resume'
 ```
 
-Resume with the original domain. Unfinished upstream installations or saved rules after firewall cancellation may require manual repair. Diagnostic logs are saved under `/var/log/tg-web-guard/`.
+The original domain and secret are retained. Conflicting or damaged configurations may still require manual repair. Diagnostic logs are saved under `/var/log/tg-web-guard/`.
 
 ## Custom landing page
 
@@ -56,11 +56,13 @@ Your proxy link remains unchanged.
 ## Features
 
 - System preflight, DNS verification and retry
-- Optional system package upgrade before installation
-- Optional APT cleanup after installation
+- Automatic installation and updates of required APT packages
+- Optional system package upgrade without package removals
+- Optional APT cache cleanup without package removals
 - WEB Proxy, automatic TLS and service startup
 - Public landing page from `index.html`
 - Optional UFW, network hardening on dedicated hosts, ping blocking, Fail2Ban, SSH hardening and security updates
+- Verified pinned upstream components; OS security updates do not upgrade upstream binaries
 
 ## License
 
