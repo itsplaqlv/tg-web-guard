@@ -10,6 +10,7 @@ ufw_backup=''
 log=''
 resume=n
 retry_upstream=n
+resume_clean=n
 state=/var/lib/tg-web-guard/pending-domain
 if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
     green=$'\033[32m'; yellow=$'\033[33m'; red=$'\033[31m'; reset=$'\033[0m'
@@ -280,11 +281,15 @@ if [[ $resume == y ]]; then
         for service in nginx.service apache2.service; do
             ! active "$service" || die "$service is already active."
         done
+        resume_clean=y
+        for path in /etc/caddy /usr/local/bin/caddy /etc/systemd/system/caddy.service /etc/tproxy-server /etc/mtproxy /opt/MTProxy /srv/tproxy-site /usr/local/bin/tproxy-server; do
+            if [[ -e $path || -L $path ]]; then resume_clean=n; fi
+        done
+        for service in caddy.service mtproxy.service tproxy-server.service tproxy-firewall.service; do
+            if active "$service"; then resume_clean=n; fi
+        done
     else
         [[ -f /etc/tproxy-server/config.json && -f /etc/tproxy-server/profiles.json && -f /srv/tproxy-site/index.html ]] || die 'Pending proxy configuration is incomplete.'
-        for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service; do
-            active "$service" || die "Cannot resume: $service is not active. Repair the service first."
-        done
     fi
 else
     field 'Domain'; domain=${REPLY,,}
@@ -299,7 +304,7 @@ upgrade_default=y
 [[ $resume == n ]] || upgrade_default=n
 if ask 'Update system packages' "$upgrade_default"; then upgrade=y; fi
 firewall_default=y
-if [[ $resume == y ]] && ! { command -v ufw >/dev/null && ufw status | grep '^Status: active$' >/dev/null; }; then
+if [[ $resume == y && $resume_clean == n ]] && ! { command -v ufw >/dev/null && ufw status | grep '^Status: active$' >/dev/null; }; then
     firewall_default=n
 fi
 if ask 'Configure firewall' "$firewall_default"; then firewall=y; if ask 'Block ping requests' y; then ping=y; fi; fi
@@ -334,12 +339,26 @@ while ! check_dns; do
     ask 'Retry DNS check' y || die 'DNS verification failed. Fix DNS and run again.'
 done
 ok 'DNS verification'
+if [[ $resume == y ]]; then
+    if [[ -e /etc/tproxy-server/config.json ]]; then
+        python3 -I -c 'import json,sys; c=json.load(open("/etc/tproxy-server/config.json")); sys.exit(c.get("public_hostname") != sys.argv[1] or bool(c.get("base_path")))' "$domain" || die 'Existing proxy configuration differs from pending state.'
+    fi
+    if [[ -e /etc/tproxy-server/profiles.json ]]; then
+        existing_secret=$(python3 -I -c 'import json; print(json.load(open("/etc/tproxy-server/profiles.json"))["profiles"][0]["secret"])') || die 'Existing proxy credentials could not be read.'
+        [[ $existing_secret =~ ^[0-9a-f]{32}$ ]] || die 'Invalid existing proxy secret.'
+        if [[ $retry_upstream == y ]]; then
+            [[ $existing_secret == "$secret" ]] || die 'Existing proxy secret differs from pending state.'
+        else
+            secret=$existing_secret
+        fi
+    fi
+fi
 if [[ $firewall == y ]]; then
     ensure_packages iptables
     require_commands iptables-save ip6tables-save
 fi
 listeners=$(ss -H -lntu)
-if [[ $resume == n ]] && awk '$5 ~ /:(80|443|2398|8080|8081|8888)$/ {found=1} END {exit !found}' <<<"$listeners"; then
+if [[ $resume == n || $resume_clean == y ]] && awk '$5 ~ /:(80|443|2398|8080|8081|8888)$/ {found=1} END {exit !found}' <<<"$listeners"; then
     die 'A required TCP/UDP port is already in use (80, 443, 2398, 8080, 8081, 8888).'
 fi
 
@@ -365,7 +384,7 @@ if [[ $firewall == y ]]; then
         warn 'Existing UFW rules and default policies will be preserved.'
     else
         ufw_mode=new
-        [[ $resume == n ]] || die 'Cannot initialize a new UFW firewall on a pending proxy installation; resume with firewall disabled.'
+        [[ $resume == n || $resume_clean == y ]] || die 'Cannot initialize a new UFW firewall on a partial proxy installation; resume with firewall disabled.'
         if active nftables.service || systemctl is-enabled --quiet nftables.service; then
             die 'nftables.service is active or enabled. Configure the firewall manually to avoid conflicts.'
         fi
@@ -413,7 +432,7 @@ if [[ $upgrade == y ]]; then
         warn 'System updates require a manual reboot.'
     fi
 fi
-if [[ $resume == n ]]; then
+if [[ $resume == n || $resume_clean == y ]]; then
     listeners=$(ss -H -lntu)
     if awk '$5 ~ /:(80|443|2398|8080|8081|8888)$/ {found=1} END {exit !found}' <<<"$listeners"; then
         die 'Required port became occupied after system updates.'
@@ -425,11 +444,19 @@ run apt-get check
 held=$(apt-mark showhold)
 if [[ -n $held ]]; then warn 'APT package holds are preserved; held packages may not be updated.'; fi
 ok 'Dependencies'
-if [[ $resume == n ]]; then
+if [[ $resume == n || $resume_clean == y ]]; then
     tables=$(nft list tables) || die 'Cannot inspect backend firewall tables.'
     if grep -Fxq 'table inet tproxy_backend' <<<"$tables"; then
         die 'Existing tproxy_backend firewall table; inspect it before installation.'
     fi
+fi
+
+if [[ $resume == n ]]; then
+    secret=$(openssl rand -hex 16)
+    install -d -m 0700 /var/lib/tg-web-guard
+    pending_tmp=$(mktemp /var/lib/tg-web-guard/pending.XXXXXXXX)
+    printf '%s\n%s\n%s\n' "$domain" "$email" "$secret" >"$pending_tmp"
+    mv -T -- "$pending_tmp" "$state"
 fi
 
 if [[ $ufw_mode != none ]]; then
@@ -494,12 +521,10 @@ if [[ $ufw_mode != none ]]; then
 fi
 
 if [[ $resume == y && $retry_upstream == n ]]; then
-    secret=$(python3 -c 'import json,sys; c=json.load(open("/etc/tproxy-server/config.json")); assert c["public_hostname"]==sys.argv[1] and not c.get("base_path"); print(json.load(open("/etc/tproxy-server/profiles.json"))["profiles"][0]["secret"])' "$domain") || die 'Could not verify existing proxy configuration.'
-    [[ $secret =~ ^[0-9a-f]{32}$ ]] || die 'Invalid existing proxy secret.'
     mkdir -m 0755 "$work/site"
     install -m 0644 /srv/tproxy-site/index.html "$work/site/index.html"
-    for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service; do
-        active "$service" || die "Cannot resume: $service is not active. Repair the service first."
+    for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service refresh-mtproxy-config.timer; do
+        run systemctl enable --now "$service"
     done
 else
 run git clone --quiet --no-checkout https://github.com/telegramdesktop/tproxy-server.git "$work/upstream"
@@ -522,23 +547,8 @@ run bash -n "$work/upstream/deploy/install.sh"
 run bash -n "$work/upstream/deploy/install-mtproxy.sh"
 mkdir -m 0755 "$work/site"
 install -m 0644 "$root/index.html" "$work/site/index.html"
-if [[ $retry_upstream == n ]]; then
-    secret=$(openssl rand -hex 16)
-    install -d -m 0700 /var/lib/tg-web-guard
-    pending_tmp=$(mktemp /var/lib/tg-web-guard/pending.XXXXXXXX)
-    printf '%s\n%s\n%s\n' "$domain" "$email" "$secret" >"$pending_tmp"
-    mv -T -- "$pending_tmp" "$state"
-else
-    if [[ -e /etc/tproxy-server/config.json ]]; then
-        python3 -c 'import json,sys; c=json.load(open("/etc/tproxy-server/config.json")); assert c["public_hostname"] == sys.argv[1] and not c.get("base_path")' "$domain" || die 'Existing proxy configuration differs from pending state.'
-    fi
-    if [[ -e /etc/tproxy-server/profiles.json ]]; then
-        existing_secret=$(python3 -c 'import json; print(json.load(open("/etc/tproxy-server/profiles.json"))["profiles"][0]["secret"])') || die 'Existing proxy credentials could not be read.'
-        [[ $existing_secret == "$secret" ]] || die 'Existing proxy secret differs from pending state.'
-    fi
-    if [[ -f /srv/tproxy-site/index.html ]]; then
-        install -m 0644 /srv/tproxy-site/index.html "$work/site/index.html"
-    fi
+if [[ $retry_upstream == y && -f /srv/tproxy-site/index.html ]]; then
+    install -m 0644 /srv/tproxy-site/index.html "$work/site/index.html"
 fi
 printf 'Installing WEB Proxy (this may take a few minutes)...\n'
 if ! printf '%s\n' "$secret" | env GOTOOLCHAIN=local GOCACHE="$work/go-cache" GOMODCACHE="$work/go-modcache" GOPATH="$work/go-path" bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
