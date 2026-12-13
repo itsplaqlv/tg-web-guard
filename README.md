@@ -19,10 +19,8 @@ A minimal Telegram WEB Proxy installer with optional server hardening.
 Run as root in an interactive SSH terminal. Review the [bootstrap script](bootstrap.sh) and [installer](install.sh) before running:
 
 ```bash
-bash -o pipefail -c 'curl -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash'
+bash -c '[[ $EUID -eq 0 ]] || { echo "Run as root." >&2; exit 1; }; { command -v curl >/dev/null && [[ -s /etc/ssl/certs/ca-certificates.crt ]] || { apt-get -o APT::Update::Error-Mode=any update && apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove curl ca-certificates && update-ca-certificates; }; } && s=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh) && [[ -n $s ]] && bash -n <<<"$s" && bash -s <<<"$s"'
 ```
-
-If curl is missing or HTTPS certificates are unavailable, first run `apt-get update && apt-get install -y --no-remove curl ca-certificates`.
 
 Enter your domain and email, select security options, and confirm.
 If a new UFW firewall is enabled, confirm access from a second SSH session.
@@ -31,7 +29,7 @@ The installer prints a private Telegram proxy link after local checks pass. Test
 If an installation fails after a pending state is saved, resume with:
 
 ```bash
-bash -o pipefail -c 'curl -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh | bash -s -- --resume'
+bash -c '[[ $EUID -eq 0 ]] || { echo "Run as root." >&2; exit 1; }; { command -v curl >/dev/null && [[ -s /etc/ssl/certs/ca-certificates.crt ]] || { apt-get -o APT::Update::Error-Mode=any update && apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove curl ca-certificates && update-ca-certificates; }; } && s=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/main/bootstrap.sh) && [[ -n $s ]] && bash -n <<<"$s" && bash -s -- --resume <<<"$s"'
 ```
 
 The original domain and secret are retained. Conflicting or damaged configurations may still require manual repair. Diagnostic logs are saved under `/var/log/tg-web-guard/`.
