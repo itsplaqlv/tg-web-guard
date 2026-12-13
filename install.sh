@@ -52,10 +52,42 @@ run() {
     fi
 }
 
+apt_ready=n
+package_installed() {
+    local status
+    status=$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) || return 1
+    [[ $status == installed ]]
+}
+ensure_packages() {
+    local pkg
+    local -a missing=()
+    for pkg in "$@"; do
+        if ! package_installed "$pkg"; then missing+=("$pkg"); fi
+    done
+    if ((${#missing[@]})); then
+        printf 'Installing dependencies: %s\n' "${missing[*]}"
+        if [[ $apt_ready == n ]]; then
+            run apt-get update
+            apt_ready=y
+        fi
+        run apt-get install -y --no-install-recommends "${missing[@]}"
+    fi
+    for pkg in "$@"; do
+        package_installed "$pkg" || die "Dependency not installed: $pkg."
+    done
+}
+require_commands() {
+    local cmd
+    for cmd in "$@"; do
+        command -v "$cmd" >/dev/null || die "Required command unavailable: $cmd. Check the system packages and PATH."
+    done
+}
+
 printf '%sTG WEB GUARD%s\n\n' "$green" "$reset"
 [[ $EUID -eq 0 ]] || die 'Run with sudo bash install.sh.'
 [[ -r /etc/os-release ]] || die 'Unsupported operating system.'
 source /etc/os-release
+require_commands apt-get dpkg dpkg-query systemctl uname mkdir mktemp dirname rm
 case $ID in
     ubuntu) minimum=22.04;; debian) minimum=12;; *) die 'Use Ubuntu or Debian.';;
 esac
@@ -65,10 +97,6 @@ dpkg --compare-versions "$VERSION_ID" ge "$minimum" || die "Requires $ID $minimu
 exec 3<>/dev/tty || die 'An interactive terminal is required.'
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 [[ -f $root/index.html && -r $root/index.html ]] || die 'index.html must be next to install.sh.'
-command -v ss >/dev/null || die 'Install iproute2 first.'
-command -v flock >/dev/null || die 'Install util-linux first.'
-exec 9>/run/lock/tg-web-guard.lock
-flock -n 9 || die 'Another installation is running.'
 
 # Upstream replaces these configurations. Never overwrite an existing deployment.
 for path in /etc/caddy /usr/local/bin/caddy /etc/systemd/system/caddy.service /etc/tproxy-server /etc/mtproxy /opt/MTProxy /srv/tproxy-site /usr/local/bin/tproxy-server; do
@@ -77,11 +105,6 @@ done
 for service in caddy.service nginx.service apache2.service mtproxy.service tproxy-server.service; do
     ! active "$service" || die "$service is already active."
 done
-listeners=$(ss -H -lntu)
-if awk '$5 ~ /:(80|443|2398|8080|8081|8888)$/ {found=1} END {exit !found}' <<<"$listeners"; then
-    die 'A required TCP/UDP port is already in use (80, 443, 2398, 8080, 8081, 8888).'
-fi
-
 field 'Domain'; domain=${REPLY,,}
 [[ ${#domain} -le 253 && $domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die 'Enter a lowercase DNS hostname without https:// or a path.'
 field 'ACME email'; email=$REPLY
@@ -91,6 +114,26 @@ if ask 'Configure firewall' y; then firewall=y; if ask 'Block ping requests' n; 
 if ask 'Enable Fail2Ban' y; then ban=y; fi
 if ask 'Enable SSH hardening' n; then ssh=y; fi
 if ask 'Enable security updates' y; then updates=y; fi
+
+warn 'Allow TCP 80/443 and your SSH port in the provider firewall; do not expose backend ports.'
+warn 'Existing non-UFW rules are not modified; upstream always installs its local backend firewall.'
+ask 'Proceed' n || { printf 'Cancelled.\n'; exit 0; }
+
+work=$(mktemp -d /tmp/tg-web-guard.XXXXXXXX)
+# Bootstrap inspection tools before checking ports and SSH. Do not install
+# optional firewall/service packages until the relevant safety checks pass.
+ensure_packages iproute2 util-linux procps
+require_commands ss ip flock sysctl systemd-run
+exec 9>/run/lock/tg-web-guard.lock
+flock -n 9 || die 'Another installation is running.'
+if [[ $firewall == y ]]; then
+    ensure_packages iptables
+    require_commands iptables-save ip6tables-save
+fi
+listeners=$(ss -H -lntu)
+if awk '$5 ~ /:(80|443|2398|8080|8081|8888)$/ {found=1} END {exit !found}' <<<"$listeners"; then
+    die 'A required TCP/UDP port is already in use (80, 443, 2398, 8080, 8081, 8888).'
+fi
 
 # Find actual listening SSH ports, not merely the configured default.
 mapfile -t ssh_ports < <(ss -H -ltnp | awk '/"sshd"/ {sub(/^.*:/,"",$4); print $4}' | sort -un)
@@ -147,13 +190,10 @@ if [[ $ban == y ]]; then
     ((${#ssh_ports[@]})) || die 'Cannot identify SSH ports for Fail2Ban.'
     [[ ! -e /etc/fail2ban/jail.d/90-tg-web-guard.local ]] || die 'Fail2Ban configuration already exists.'
 fi
-warn 'Allow TCP 80/443 and your SSH port in the provider firewall; do not expose backend ports.'
-warn 'Existing non-UFW rules are not modified; upstream always installs its local backend firewall.'
-ask 'Proceed' n || { printf 'Cancelled.\n'; exit 0; }
-
-work=$(mktemp -d /tmp/tg-web-guard.XXXXXXXX)
-run apt-get update
-run apt-get install -y --no-install-recommends ca-certificates curl git openssl dnsutils nftables
+# Include the upstream MTProxy build prerequisites; upstream manages its own
+# verified Caddy and Go downloads and may repeat its package checks.
+ensure_packages ca-certificates curl git openssl dnsutils nftables build-essential libssl-dev zlib1g-dev
+require_commands curl git openssl dig nft make gcc tar sha256sum sha512sum
 ok 'Dependencies'
 
 # A direct IPv4 record is mandatory. Validate any AAAA against this host as well.
@@ -174,7 +214,8 @@ ok 'DNS verification'
 if [[ $ufw_mode != none ]]; then
     if [[ $ufw_mode == new ]]; then
         [[ -z $(nft list ruleset) ]] || die 'Existing nftables rules detected after dependency installation.'
-        run apt-get install -y --no-install-recommends ufw
+        ensure_packages ufw
+        require_commands ufw
         grep -Eq '^IPV6=yes$' /etc/default/ufw || die 'UFW IPv6 support is not enabled.'
         run ufw default deny incoming
         run ufw default allow outgoing
@@ -222,7 +263,8 @@ if [[ $ping == y ]]; then
     ok 'Ping settings applied'
 fi
 if [[ $ban == y ]]; then
-    run apt-get install -y --no-install-recommends fail2ban python3-systemd
+    ensure_packages fail2ban python3-systemd iptables
+    require_commands fail2ban-client
     if ! fail2ban-client status sshd >/dev/null 2>&1; then
         ports=$(IFS=,; printf '%s' "${ssh_ports[*]}")
         cat >/etc/fail2ban/jail.d/90-tg-web-guard.local <<JAIL
@@ -257,7 +299,8 @@ if [[ $ssh == y ]]; then
     ok 'SSH hardening (authentication methods unchanged)'
 fi
 if [[ $updates == y ]]; then
-    run apt-get install -y --no-install-recommends unattended-upgrades
+    ensure_packages unattended-upgrades
+    require_commands unattended-upgrade
     printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >/etc/apt/apt.conf.d/90-tg-web-guard-periodic
     cat >/etc/apt/apt.conf.d/99-tg-web-guard-security <<'APT'
 #clear Unattended-Upgrade::Allowed-Origins;
