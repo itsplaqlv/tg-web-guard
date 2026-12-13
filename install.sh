@@ -252,10 +252,10 @@ if ask 'Enable security updates' y; then updates=y; fi
 if ask 'Clean up system after installation' y; then tidy=y; fi
 
 if [[ $upgrade == y ]]; then
-    warn 'System updates may restart existing services. No automatic reboot will be requested.'
+    warn 'Updates may restart services. No automatic reboot.'
 fi
-warn 'Allow TCP 80/443 and your SSH port in the provider firewall; do not expose backend ports.'
-warn 'Existing non-UFW rules are not modified; upstream always installs its local backend firewall.'
+warn 'Provider firewall: allow SSH and TCP 80/443 only.'
+warn 'Existing firewall rules preserved; backend protection added.'
 if [[ $retry_upstream == y ]]; then warn 'Resuming the pending upstream installation; proxy services may restart.'; fi
 ask 'Proceed' n || { printf 'Cancelled.\n'; exit 0; }
 
@@ -351,7 +351,7 @@ if [[ $upgrade == y ]]; then
     run apt-get check
     ok 'System packages'
     if [[ -e /run/reboot-required ]]; then
-        warn 'A reboot is required to finish system updates. Reboot manually when convenient.'
+        warn 'System updates require a manual reboot.'
     fi
 fi
 if [[ $resume == n ]]; then
@@ -402,8 +402,8 @@ if [[ $ufw_mode != none ]]; then
         rollback="tg-web-guard-rollback-$$"
         systemd-run --quiet --unit="$rollback" --on-active=3min /usr/sbin/ufw --force disable
         run ufw --force enable
-        warn 'Open a second SSH session now. Firewall auto-disables in 3 minutes unless confirmed.'
-        ask 'New SSH session works' n || die 'Firewall activation cancelled.'
+        warn 'Open a second SSH session. Confirm within 3 min or UFW disables.'
+        ask 'Second SSH session connected' n || die 'Firewall activation cancelled.'
         systemctl is-active --quiet "$rollback.timer" || die 'Firewall confirmation timed out.'
         systemctl stop "$rollback.timer"
         ufw status | grep '^Status: active$' >/dev/null || die 'Firewall is not active.'
@@ -645,7 +645,7 @@ grep -Eq 'iifname != "lo" tcp dport \{ 2398, 8888 \} drop' "$work/backend.rules"
 [[ $(stat -c '%u:%a' /etc/mtproxy/mtproxy.env) == 0:640 ]] || die 'Unexpected MTProxy credential file permissions.'
 ok 'Secret file permissions'
 ok 'Service checks'
-warn 'Local checks passed. Test the proxy from a compatible Telegram client on another network.'
+warn 'Local checks passed. Test Telegram from another network.'
 rm -f -- "$state"
 printf '\n%sInstallation complete.%s\nDomain: %s\nPort: 443\n\nProxy link:\nhttps://t.me/webproxy?server=%s&secret=%s\n' "$green" "$reset" "$domain" "$domain" "$secret"
 printf '\nUse a WEB Proxy-compatible Telegram client. Keep the link private.\n'
