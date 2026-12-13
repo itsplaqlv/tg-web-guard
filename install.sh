@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+
+UPSTREAM=c8adb8b7c6b7fc46c12ae3acb68be9070c26a8e8
+work=''
+rollback=''
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+    green=$'\033[32m'; yellow=$'\033[33m'; red=$'\033[31m'; reset=$'\033[0m'
+else
+    green=''; yellow=''; red=''; reset=''
+fi
+ok() { printf '%s[OK]%s %s\n' "$green" "$reset" "$*"; }
+warn() { printf '%s[!]%s %s\n' "$yellow" "$reset" "$*" >&2; }
+die() { printf '%s[ERROR]%s %s\n' "$red" "$reset" "$*" >&2; exit 1; }
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [[ -n $rollback ]]; then
+        ufw --force disable >/dev/null 2>&1 || true
+        systemctl stop "$rollback.timer" >/dev/null 2>&1 || true
+    fi
+    [[ -z $work ]] || rm -rf -- "$work"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+trap 'die "Installation failed at line $LINENO. Inspect local service logs."' ERR
+ask() {
+    local prompt=$1 default=$2 answer hint='y/N'
+    [[ $default == y ]] && hint='Y/n'
+    while true; do
+        printf '%s? [%s]: ' "$prompt" "$hint"
+        read -r -u 3 answer || die 'Input closed.'
+        case ${answer,,} in
+            y|yes) return 0;; n|no) return 1;;
+            '') [[ $default == y ]] && return 0; return 1;;
+        esac
+    done
+}
+field() {
+    printf '%s: ' "$1" >&2
+    IFS= read -r -u 3 REPLY || die 'Input closed.'
+}
+active() { systemctl is-active --quiet "$1"; }
+run() {
+    # Keep temporary command output private; never dump credentials into logs.
+    if ! "$@" >"$work/command.log" 2>&1; then
+        die "Command failed: $1. Check the relevant local service or package logs."
+    fi
+}
+
+printf '%sTG WEB GUARD%s\n\n' "$green" "$reset"
+[[ $EUID -eq 0 ]] || die 'Run with sudo bash install.sh.'
+[[ -r /etc/os-release ]] || die 'Unsupported operating system.'
+source /etc/os-release
+case $ID in
+    ubuntu) minimum=22.04;; debian) minimum=12;; *) die 'Use Ubuntu or Debian.';;
+esac
+dpkg --compare-versions "$VERSION_ID" ge "$minimum" || die "Requires $ID $minimum or newer."
+[[ $(uname -m) == x86_64 ]] || die 'Only x86_64 is supported by upstream.'
+[[ -d /run/systemd/system ]] || die 'A systemd host is required.'
+exec 3<>/dev/tty || die 'An interactive terminal is required.'
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+[[ -f $root/index.html && -r $root/index.html ]] || die 'index.html must be next to install.sh.'
+command -v ss >/dev/null || die 'Install iproute2 first.'
+command -v flock >/dev/null || die 'Install util-linux first.'
+exec 9>/run/lock/tg-web-guard.lock
+flock -n 9 || die 'Another installation is running.'
+
+# Upstream replaces these configurations. Never overwrite an existing deployment.
+for path in /etc/caddy /usr/local/bin/caddy /etc/systemd/system/caddy.service /etc/tproxy-server /etc/mtproxy /opt/MTProxy /srv/tproxy-site /usr/local/bin/tproxy-server; do
+    [[ ! -e $path && ! -L $path ]] || die "Existing $path; use a clean proxy host or integrate manually."
+done
+for service in caddy.service nginx.service apache2.service mtproxy.service tproxy-server.service; do
+    ! active "$service" || die "$service is already active."
+done
+listeners=$(ss -H -lntu)
+if awk '$5 ~ /:(80|443|2398|8080|8081|8888)$/ {found=1} END {exit !found}' <<<"$listeners"; then
+    die 'A required TCP/UDP port is already in use (80, 443, 2398, 8080, 8081, 8888).'
+fi
+
+field 'Domain'; domain=${REPLY,,}
+[[ ${#domain} -le 253 && $domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die 'Enter a lowercase DNS hostname without https:// or a path.'
+field 'ACME email'; email=$REPLY
+[[ $email =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die 'Enter a valid contact email.'
+firewall=n; ping=n; ban=n; ssh=n; updates=n
+if ask 'Configure firewall' y; then firewall=y; if ask 'Block ping requests' n; then ping=y; fi; fi
+if ask 'Enable Fail2Ban' y; then ban=y; fi
+if ask 'Enable SSH hardening' n; then ssh=y; fi
+if ask 'Enable security updates' y; then updates=y; fi
+
+# Find actual listening SSH ports, not merely the configured default.
+mapfile -t ssh_ports < <(ss -H -ltnp | awk '/"sshd"/ {sub(/^.*:/,"",$4); print $4}' | sort -un)
+if active ssh.socket; then
+    while read -r endpoint _; do
+        port=${endpoint##*:}
+        if [[ $port =~ ^[0-9]+$ && $port -ge 1 && $port -le 65535 ]]; then ssh_ports+=("$port"); fi
+    done < <(systemctl show ssh.socket -p Listen --value | sed 's/ (Stream) / (Stream)\n/g')
+fi
+if [[ -n ${SSH_CONNECTION:-} ]]; then
+    read -r _ _ _ session_port <<<"$SSH_CONNECTION"
+    if [[ $session_port =~ ^[0-9]+$ && $session_port -ge 1 && $session_port -le 65535 ]]; then ssh_ports+=("$session_port"); fi
+fi
+if ((${#ssh_ports[@]})); then mapfile -t ssh_ports < <(printf '%s\n' "${ssh_ports[@]}" | sort -un); fi
+ufw_mode=none
+if [[ $firewall == y ]]; then
+    if command -v ufw >/dev/null && ufw status | grep -q '^Status: active$'; then
+        ufw_mode=existing
+        warn 'Existing UFW rules and default policies will be preserved.'
+    else
+        ufw_mode=new
+        ((${#ssh_ports[@]})) || die 'Cannot identify the SSH port. Re-run with firewall disabled.'
+        [[ $(sysctl -n net.ipv4.ip_forward) == 0 && $(sysctl -n net.ipv6.conf.all.forwarding 2>/dev/null || echo 0) == 0 ]] || die 'IP forwarding is active. Configure the existing VPN firewall manually.'
+        while read -r proto _ _ _ addr _; do
+            [[ -z $addr || $addr == 127.* || $addr == '[::1]:'* || $addr == '::1:'* ]] && continue
+            port=${addr##*:}; known=n
+            for p in "${ssh_ports[@]}"; do [[ $proto == tcp && $port == "$p" ]] && known=y; done
+            [[ $known == y ]] || die "Other listener detected ($proto $addr). Re-run with firewall disabled."
+        done <<<"$listeners"
+        for tool in iptables-save ip6tables-save iptables-legacy-save ip6tables-legacy-save; do
+            if command -v "$tool" >/dev/null; then
+                rules=$("$tool") || die "Cannot inspect $tool."
+                if grep -Eq '^(-A |:[^ ]+ (DROP|REJECT) )' <<<"$rules"; then die 'Existing firewall rules detected. Configure them manually.'; fi
+            fi
+        done
+        if command -v nft >/dev/null; then
+            rules=$(nft list ruleset) || die 'Cannot inspect nftables.'
+            [[ -z $rules ]] || die 'Existing nftables rules detected. Configure them manually.'
+        elif [[ -e /etc/nftables.conf ]]; then
+            die 'Existing nftables configuration detected. Configure it manually.'
+        fi
+        if command -v ufw >/dev/null; then
+            added=$(ufw show added) || die 'Cannot inspect UFW.'
+            if grep -q '^ufw ' <<<"$added"; then die 'Inactive UFW has saved rules. Configure it manually.'; fi
+        fi
+        warn "New UFW: allow SSH (${ssh_ports[*]}), TCP 80/443; deny other incoming connections."
+    fi
+fi
+if [[ $ssh == y ]]; then
+    [[ -x /usr/sbin/sshd && -d /etc/ssh/sshd_config.d ]] && active ssh.service || die 'OpenSSH service required for SSH hardening.'
+    [[ ! -e /etc/ssh/sshd_config.d/00-tg-web-guard.conf ]] || die 'SSH hardening configuration already exists.'
+fi
+if [[ $ban == y ]]; then
+    ((${#ssh_ports[@]})) || die 'Cannot identify SSH ports for Fail2Ban.'
+    [[ ! -e /etc/fail2ban/jail.d/90-tg-web-guard.local ]] || die 'Fail2Ban configuration already exists.'
+fi
+warn 'Allow TCP 80/443 and your SSH port in the provider firewall; do not expose backend ports.'
+warn 'Existing non-UFW rules are not modified; upstream always installs its local backend firewall.'
+ask 'Proceed' n || { printf 'Cancelled.\n'; exit 0; }
+
+work=$(mktemp -d /tmp/tg-web-guard.XXXXXXXX)
+run apt-get update
+run apt-get install -y --no-install-recommends ca-certificates curl git openssl dnsutils nftables
+ok 'Dependencies'
+
+# A direct IPv4 record is mandatory. Validate any AAAA against this host as well.
+public_ip=$(curl -4fsS --noproxy '*' --proto '=https' --max-time 15 https://api.ipify.org)
+[[ $public_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die 'Cannot determine public IPv4.'
+a_records=$(dig +time=5 +tries=2 +short A "$domain" | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' | sort -u) || die 'No DNS A record found.'
+[[ $a_records == "$public_ip" ]] || die 'DNS A record must point directly to this server.'
+aaaa_records=$(dig +time=5 +tries=2 +short AAAA "$domain") || die 'DNS AAAA lookup failed.'
+if [[ -n $aaaa_records ]]; then
+    local_v6=$(ip -6 -o addr show scope global | awk '{sub(/\/.*/,"",$4); print $4}')
+    while IFS= read -r addr; do
+        [[ $addr == *:* ]] || continue
+        grep -Fxq "$addr" <<<"$local_v6" || die 'AAAA record does not match a local IPv6 address.'
+    done <<<"$aaaa_records"
+fi
+ok 'DNS verification'
+
+if [[ $ufw_mode != none ]]; then
+    if [[ $ufw_mode == new ]]; then
+        [[ -z $(nft list ruleset) ]] || die 'Existing nftables rules detected after dependency installation.'
+        run apt-get install -y --no-install-recommends ufw
+        grep -Eq '^IPV6=yes$' /etc/default/ufw || die 'UFW IPv6 support is not enabled.'
+        run ufw default deny incoming
+        run ufw default allow outgoing
+        for p in "${ssh_ports[@]}"; do run ufw allow "$p/tcp"; done
+    fi
+    grep -Eq '^IPV6=yes$' /etc/default/ufw || die 'UFW IPv6 support is not enabled.'
+    run ufw allow 80/tcp
+    run ufw allow 443/tcp
+    if [[ $ufw_mode == new ]]; then
+        rollback="tg-web-guard-rollback-$$"
+        systemd-run --quiet --unit="$rollback" --on-active=3min /usr/sbin/ufw --force disable
+        run ufw --force enable
+        warn 'Open a second SSH session now. Firewall auto-disables in 3 minutes unless confirmed.'
+        ask 'New SSH session works' n || die 'Firewall activation cancelled.'
+        systemctl is-active --quiet "$rollback.timer" || die 'Firewall confirmation timed out.'
+        systemctl stop "$rollback.timer"
+        rollback=''
+        ufw status | grep -q '^Status: active$' || die 'Firewall is not active.'
+    fi
+    ok 'Firewall'
+fi
+
+run git clone --quiet --no-checkout https://github.com/telegramdesktop/tproxy-server.git "$work/upstream"
+run git -C "$work/upstream" checkout --quiet --detach "$UPSTREAM"
+[[ $(git -C "$work/upstream" rev-parse HEAD) == "$UPSTREAM" ]] || die 'Upstream revision mismatch.'
+mkdir -m 0755 "$work/site"
+install -m 0644 "$root/index.html" "$work/site/index.html"
+secret=$(openssl rand -hex 16)
+printf 'Installing WEB Proxy (this may take a few minutes)...\n'
+# Feed the secret via stdin rather than exposing it in command arguments.
+if ! printf '%s\n' "$secret" | bash "$work/upstream/deploy/install.sh" --hostname "$domain" --email "$email" --site-dir "$work/site" --base-path none >"$work/upstream.log" 2>&1; then
+    die 'Upstream installation failed. Inspect journalctl -u caddy -u mtproxy -u tproxy-server.'
+fi
+ok 'WEB Proxy'
+
+if [[ $ping == y ]]; then
+    file=/etc/sysctl.d/90-tg-web-guard-ping.conf
+    printf 'net.ipv4.icmp_echo_ignore_all = 1\n' >"$file"
+    if [[ -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then printf 'net.ipv6.icmp.echo_ignore_all = 1\n' >>"$file"; fi
+    chmod 0644 "$file"
+    run sysctl -p "$file"
+    if [[ -e /proc/sys/net/ipv6/conf/all/disable_ipv6 && $(sysctl -n net.ipv6.conf.all.disable_ipv6) == 0 && ! -e /proc/sys/net/ipv6/icmp/echo_ignore_all ]]; then
+        warn 'This kernel does not expose the IPv6 echo setting; only IPv4 ping was blocked.'
+    fi
+    ok 'Ping settings applied'
+fi
+if [[ $ban == y ]]; then
+    run apt-get install -y --no-install-recommends fail2ban python3-systemd
+    if ! fail2ban-client status sshd >/dev/null 2>&1; then
+        ports=$(IFS=,; printf '%s' "${ssh_ports[*]}")
+        cat >/etc/fail2ban/jail.d/90-tg-web-guard.local <<JAIL
+[sshd]
+enabled = true
+backend = systemd
+port = $ports
+maxretry = 5
+findtime = 10m
+bantime = 1h
+JAIL
+        if ! fail2ban-client -t >"$work/command.log" 2>&1; then
+            rm -f /etc/fail2ban/jail.d/90-tg-web-guard.local
+            die 'Fail2Ban configuration rejected; change removed.'
+        fi
+        run systemctl enable --now fail2ban.service
+        run fail2ban-client reload
+    else
+        warn 'Existing SSH jail preserved.'
+    fi
+    run fail2ban-client status sshd
+    ok 'Fail2Ban'
+fi
+if [[ $ssh == y ]]; then
+    file=/etc/ssh/sshd_config.d/00-tg-web-guard.conf
+    printf 'MaxAuthTries 4\nLoginGraceTime 45\nPermitEmptyPasswords no\n' >"$file"
+    chmod 0644 "$file"
+    effective=$(/usr/sbin/sshd -T 2>/dev/null) || effective=''
+    if ! /usr/sbin/sshd -t || ! grep -Fxq 'maxauthtries 4' <<<"$effective" || ! grep -Fxq 'logingracetime 45' <<<"$effective" || ! grep -Fxq 'permitemptypasswords no' <<<"$effective" || ! systemctl reload ssh.service; then
+        rm -f "$file"; systemctl reload ssh.service || true; die 'SSH configuration rejected; change removed.'
+    fi
+    ok 'SSH hardening (authentication methods unchanged)'
+fi
+if [[ $updates == y ]]; then
+    run apt-get install -y --no-install-recommends unattended-upgrades
+    printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' >/etc/apt/apt.conf.d/90-tg-web-guard-periodic
+    cat >/etc/apt/apt.conf.d/99-tg-web-guard-security <<'APT'
+#clear Unattended-Upgrade::Allowed-Origins;
+#clear Unattended-Upgrade::Origins-Pattern;
+Unattended-Upgrade::Automatic-Reboot "false";
+APT
+    if [[ $ID == ubuntu ]]; then
+        printf '%s\n' 'Unattended-Upgrade::Allowed-Origins { "${distro_id}:${distro_codename}-security"; };' >>/etc/apt/apt.conf.d/99-tg-web-guard-security
+    else
+        printf '%s\n' 'Unattended-Upgrade::Origins-Pattern { "origin=Debian,codename=${distro_codename}-security,label=Debian-Security"; "origin=Debian,codename=${distro_codename},label=Debian-Security"; };' >>/etc/apt/apt.conf.d/99-tg-web-guard-security
+    fi
+    run systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+    ok 'Security updates'
+fi
+
+# Check readiness and the actual certificate/site, not just running processes.
+run curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:8081/readyz
+ready=n
+for ((i=0;i<30;i++)); do
+    if curl --noproxy '*' -fsS --max-time 5 --resolve "$domain:443:127.0.0.1" "https://$domain/" -o "$work/site-response" 2>/dev/null; then ready=y; break; fi
+    sleep 3
+done
+[[ $ready == y ]] || die 'HTTPS verification failed; check DNS, provider firewall and Caddy logs.'
+cmp -s "$work/site/index.html" "$work/site-response" || die 'Landing page response differs from index.html.'
+for service in tproxy-firewall.service mtproxy.service tproxy-server.service caddy.service; do active "$service" || die "$service is not active."; done
+ok 'TLS certificate'
+ok 'Landing page'
+ok 'Service checks'
+printf '\n%sInstallation complete.%s\nDomain: %s\nPort: 443\n\nProxy link:\nhttps://t.me/webproxy?server=%s&secret=%s\n' "$green" "$reset" "$domain" "$domain" "$secret"
+printf '\nUse a WEB Proxy-compatible Telegram client. Keep the link private.\n'
