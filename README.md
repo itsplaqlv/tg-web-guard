@@ -39,14 +39,18 @@ Failures inside the upstream installer require manual repair. Diagnostic logs ar
 > [!WARNING]
 > Use your own `index.html`. The bundled page is only an example. Identical landing pages across deployments can make them easier to recognize. A custom page does not guarantee protection from network blocking.
 
-To replace the landing page after installation, upload your own self-contained HTML file to the server and run as root:
+To replace the landing page after installation:
 
-```bash
-install -m 0644 /path/to/index.html /srv/tproxy-site/index.html
-systemctl restart tproxy-server.service
-```
+1. Connect to your VPS via SFTP (for example, using WinSCP) with permission to edit the site directory.
+2. Open `/srv/tproxy-site/`.
+3. Replace `index.html` with your own self-contained HTML file. Make sure the file is readable by the proxy service.
+4. Run as root:
 
-Replace `/path/to/index.html` with the actual path to your file.
+   ```bash
+   systemctl restart tproxy-server.service
+   ```
+
+Your proxy link remains unchanged.
 
 ## Features
 
