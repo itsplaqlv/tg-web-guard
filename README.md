@@ -52,7 +52,13 @@ Cleanup removes unused build tools and other unused APT dependencies. Protected 
 
 Use your own page. Identical pages can make servers easier to identify.
 
-Replace `/srv/tproxy-site/index.html` with a readable, self-contained HTML file. Then run `systemctl restart tproxy-server.service`. Your proxy link stays the same.
+Replace `/srv/tproxy-site/index.html` with a readable, self-contained HTML file. Then run this command as root.
+
+```bash
+systemctl restart tproxy-server.service
+```
+
+Your proxy link stays the same.
 
 ## Resume an interrupted installation
 
