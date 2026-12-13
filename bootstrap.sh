@@ -11,6 +11,11 @@ bootstrap() (
         exit 1
     fi
     [[ $# -eq 0 || ( $# -eq 1 && $1 == --resume ) ]] || { printf '[ERROR] Invalid argument.\n' >&2; exit 1; }
+    if ! command -v tar >/dev/null || ! command -v gzip >/dev/null || ! command -v flock >/dev/null; then
+        printf 'Installing bootstrap dependencies...\n'
+        apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove --no-install-recommends tar gzip util-linux
+    fi
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 130' INT
