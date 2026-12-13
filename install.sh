@@ -113,7 +113,7 @@ field 'ACME email'; email=$REPLY
 [[ $email =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die 'Enter a valid contact email.'
 firewall=n; ping=n; ban=n; ssh=n; updates=n; upgrade=n; tidy=n
 if ask 'Update system packages' y; then upgrade=y; fi
-if ask 'Configure firewall' y; then firewall=y; if ask 'Block ping requests' n; then ping=y; fi; fi
+if ask 'Configure firewall' y; then firewall=y; if ask 'Block ping requests' y; then ping=y; fi; fi
 if ask 'Enable Fail2Ban' y; then ban=y; fi
 if ask 'Enable SSH hardening' n; then ssh=y; fi
 if ask 'Enable security updates' y; then updates=y; fi
