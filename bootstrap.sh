@@ -27,6 +27,10 @@ bootstrap() (
         printf '[ERROR] Installation files are missing.\n' >&2
         exit 1
     fi
+    if ! bash -n "$source_dir/install.sh"; then
+        printf '[ERROR] Installer syntax check failed.\n' >&2
+        exit 1
+    fi
     bash "$source_dir/install.sh" "$@" </dev/tty
 )
 bootstrap "$@"
