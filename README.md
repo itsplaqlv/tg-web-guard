@@ -2,7 +2,9 @@
 
 **English** · [Русский](README.ru.md)
 
-Install [Telegram WEB Proxy](https://github.com/telegramdesktop/tproxy-server) with HTTPS and optional server protection.
+Automated installation of [Telegram WEB Proxy](https://github.com/telegramdesktop/tproxy-server) with HTTPS and optional server protection.
+
+**Version:** [v1.0 · stable](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0) · **Related:** [TG WS Guard](https://github.com/itsplaqlv/tg-ws-guard)
 
 ## Requirements
 
@@ -17,7 +19,7 @@ Allow your SSH port and TCP ports 80 and 443 in the provider firewall. Keep port
 
 ## Installation
 
-Review [bootstrap.sh](bootstrap.sh) and [install.sh](install.sh). Connect via SSH as `root` (for example, `ssh root@SERVER_IP`) and run the entire block. Missing basic dependencies are installed before the setup prompts. The command installs the fixed [v1.0 release](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0). The `main` branch contains stable releases; development takes place in `dev`.
+Review [bootstrap.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/bootstrap.sh) and [install.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/install.sh). Connect via SSH as `root` (for example, `ssh root@SERVER_IP`) and run the entire block. Missing basic dependencies are installed before the setup prompts. The command installs the fixed [v1.0 release](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0). The `main` branch contains stable releases; development takes place in `dev`.
 
 ```bash
 bash -c '
@@ -58,7 +60,9 @@ Cleanup checks the APT removal plan and protects the running kernel and critical
 
 The installer does not clear shell history or system logs. System updates may require a manual reboot.
 
-## Landing page
+## Configuration
+
+### Landing page
 
 > [!WARNING]
 > Use your own `index.html`. The bundled page is only an example. Identical landing pages can make servers easier to recognize. A custom page does not guarantee protection from network blocking.

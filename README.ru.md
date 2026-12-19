@@ -2,7 +2,9 @@
 
 [English](README.md) · **Русский**
 
-Установка [Telegram WEB Proxy](https://github.com/telegramdesktop/tproxy-server) с HTTPS и дополнительной защитой сервера.
+Автоматическая установка [Telegram WEB Proxy](https://github.com/telegramdesktop/tproxy-server) с HTTPS и защитой сервера.
+
+**Версия:** [v1.0 · стабильная](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0) · **Другой проект:** [TG WS Guard](https://github.com/itsplaqlv/tg-ws-guard)
 
 ## Требования
 
@@ -17,7 +19,7 @@
 
 ## Установка
 
-Ознакомьтесь с [bootstrap.sh](bootstrap.sh) и [install.sh](install.sh). Подключитесь по SSH от имени `root` (например, `ssh root@SERVER_IP`) и выполните весь блок. Недостающие базовые зависимости устанавливаются до выбора настроек. Команда устанавливает зафиксированный [релиз v1.0](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0). Ветка `main` содержит стабильные релизы, разработка ведётся в `dev`.
+Ознакомьтесь с [bootstrap.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/bootstrap.sh) и [install.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/install.sh). Подключитесь по SSH от имени `root` (например, `ssh root@SERVER_IP`) и выполните весь блок. Недостающие базовые зависимости устанавливаются до выбора настроек. Команда устанавливает зафиксированный [релиз v1.0](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0). Ветка `main` содержит стабильные релизы, разработка ведётся в `dev`.
 
 ```bash
 bash -c '
@@ -58,7 +60,9 @@ s=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-ti
 
 Установщик не очищает историю команд и системные журналы. После обновления системы может потребоваться ручная перезагрузка.
 
-## Страница-заглушка
+## Конфигурация
+
+### Страница-заглушка
 
 > [!WARNING]
 > Используйте собственный `index.html`. Страница из репозитория служит только примером. Одинаковые страницы упрощают распознавание серверов. Собственная страница не гарантирует защиту от сетевых блокировок.
