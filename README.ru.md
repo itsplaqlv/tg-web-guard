@@ -4,7 +4,7 @@
 
 Автоматическая установка [Telegram WEB Proxy](https://github.com/telegramdesktop/tproxy-server) с HTTPS и защитой сервера.
 
-**Версия:** [v1.0 · стабильная](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0) · **Другой проект:** [TG WS Guard](https://github.com/itsplaqlv/tg-ws-guard)
+**Версия:** [dev · в разработке](https://github.com/itsplaqlv/tg-web-guard/tree/dev) · **Другой проект:** [TG WS Guard](https://github.com/itsplaqlv/tg-ws-guard)
 
 ## Требования
 
@@ -19,7 +19,10 @@
 
 ## Установка
 
-Ознакомьтесь с [bootstrap.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/bootstrap.sh) и [install.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/install.sh). Подключитесь по SSH от имени `root` (например, `ssh root@SERVER_IP`) и выполните весь блок. Недостающие базовые зависимости устанавливаются до выбора настроек. Команда устанавливает зафиксированный [релиз v1.0](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0). Ветка `main` содержит стабильные релизы, разработка ведётся в `dev`.
+> [!IMPORTANT]
+> Тестовая версия из ветки `dev`. Содержимое ветки может измениться. Для стабильной установки используйте [релиз v1.0](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0).
+
+Ознакомьтесь с [bootstrap.sh](https://github.com/itsplaqlv/tg-web-guard/blob/dev/bootstrap.sh) и [install.sh](https://github.com/itsplaqlv/tg-web-guard/blob/dev/install.sh). Подключитесь по SSH от имени `root` (например, `ssh root@SERVER_IP`) и выполните весь блок. Недостающие базовые зависимости устанавливаются до выбора настроек. Ветка `main` содержит стабильные релизы, разработка ведётся в `dev`.
 
 ```bash
 bash -c '
@@ -29,8 +32,8 @@ if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-remove --no-install-recommends curl ca-certificates &&
     update-ca-certificates || exit 1
 fi
-s=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/v1.0/bootstrap.sh) &&
-[[ -n $s ]] && bash -n <<<"$s" && bash -s <<<"$s"
+s=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/dev/bootstrap.sh) &&
+[[ -n $s ]] && bash -n <<<"$s" && bash -s -- --dev <<<"$s"
 '
 ```
 
@@ -77,10 +80,10 @@ systemctl restart tproxy-server.service
 
 ## Восстановление
 
-Если при прерванной установке v1.0 было сохранено состояние, выполните от имени `root`:
+Если при прерванной установке из `dev` было сохранено состояние, выполните от имени `root`:
 
 ```bash
-bash -c 's=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/v1.0/bootstrap.sh) && [[ -n $s ]] && bash -n <<<"$s" && bash -s -- --resume <<<"$s"'
+bash -c 's=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/dev/bootstrap.sh) && [[ -n $s ]] && bash -n <<<"$s" && bash -s -- --dev --resume <<<"$s"'
 ```
 
 Домен и секрет сохраняются. Выберите настройки заново. Значения по умолчанию могут отличаться от новой установки. Ответ «Нет» не отменяет уже внесённые изменения. Повреждённые или конфликтующие настройки могут потребовать ручного исправления.

@@ -10,7 +10,34 @@ bootstrap() (
         printf '[ERROR] An interactive systemd host is required.\n' >&2
         exit 1
     fi
-    [[ $# -eq 0 || ( $# -eq 1 && $1 == --resume ) ]] || { printf '[ERROR] Invalid argument.\n' >&2; exit 1; }
+    archive_ref=refs/tags/v1.0
+    dev=n
+    resume=n
+    installer_args=()
+    for arg in "$@"; do
+        case "$arg" in
+            --dev)
+                if [[ $dev == y ]]; then
+                    printf '[ERROR] Duplicate argument: --dev.\n' >&2
+                    exit 1
+                fi
+                dev=y
+                archive_ref=refs/heads/dev
+                ;;
+            --resume)
+                if [[ $resume == y ]]; then
+                    printf '[ERROR] Duplicate argument: --resume.\n' >&2
+                    exit 1
+                fi
+                resume=y
+                installer_args+=(--resume)
+                ;;
+            *)
+                printf '[ERROR] Invalid argument: %s.\n' "$arg" >&2
+                exit 1
+                ;;
+        esac
+    done
     if ! command -v tar >/dev/null || ! command -v gzip >/dev/null || ! command -v flock >/dev/null; then
         printf 'Installing bootstrap dependencies...\n'
         apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
@@ -21,7 +48,7 @@ bootstrap() (
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
     if ! curl -fsSL --connect-timeout 15 --max-time 180 --retry 2 --proto '=https' --proto-redir '=https' \
-        https://github.com/itsplaqlv/tg-web-guard/archive/refs/tags/v1.0.tar.gz \
+        "https://github.com/itsplaqlv/tg-web-guard/archive/${archive_ref}.tar.gz" \
         -o "$work/source.tar.gz"; then
         printf '[ERROR] Could not download TG WEB GUARD.\n' >&2
         exit 1
@@ -37,6 +64,6 @@ bootstrap() (
         printf '[ERROR] Installer syntax check failed.\n' >&2
         exit 1
     fi
-    bash "$source_dir/install.sh" "$@" </dev/tty
+    bash "$source_dir/install.sh" "${installer_args[@]}" </dev/tty
 )
 bootstrap "$@"
