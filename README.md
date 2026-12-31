@@ -1,29 +1,23 @@
 # TG WEB GUARD
 
-**English** · [Русский](README.ru.md)
+[Русский](README.ru.md)
 
-Automated installation of [Telegram WEB Proxy](https://github.com/telegramdesktop/tproxy-server) with HTTPS and configurable server protection.
-
-**Version:** [v1.0 · stable](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0)
-
-Stable releases are published from `main`; development takes place in `dev`.
+Installer for [Telegram WEB Proxy](https://github.com/telegramdesktop/tproxy-server) with HTTPS, a landing page and configurable server protection.
 
 ## Requirements
 
-- Clean, dedicated VPS running Debian 12+ or Ubuntu 22.04+ (x86_64, systemd).
-- SSH access as `root`. Only trusted users should have local access to the server.
-- At least 2 GiB free disk space on `/` and 768 MiB on an executable `/var/tmp` or `/tmp`. Recommended: at least 1 GiB RAM plus swap.
-- Domain name and email address for TLS certificates.
+- Clean, dedicated VPS with Debian 12+ or Ubuntu 22.04+ (x86_64, systemd).
+- SSH access as `root`. Local access for trusted users only.
+- At least 2 GiB free on `/` and 768 MiB on executable `/var/tmp` or `/tmp`. At least 1 GiB RAM plus swap recommended.
+- Domain and email address for TLS certificates.
 
-Create a DNS A record pointing to the server's public IPv4 address. If you have AAAA records, they must point to working IPv6 addresses on the server. DNS must resolve directly to the server.
+Point the DNS A record to the server's public IPv4 address. Any AAAA records must point to working IPv6 addresses on the server.
 
-Allow your SSH port and TCP ports 80 and 443 in the provider firewall. Keep ports 2398, 8080, 8081 and 8888 private. All six proxy ports must be free (TCP and UDP).
+Allow SSH and TCP ports 80 and 443 in the provider firewall. Keep ports 2398, 8080, 8081 and 8888 private. All six proxy ports must be free (TCP and UDP).
 
 ## Installation
 
-Review [bootstrap.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/bootstrap.sh) and [install.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/install.sh).
-
-Connect via SSH as `root` (for example, `ssh root@SERVER_IP`) and run the entire block. Missing basic dependencies are installed before the setup prompts. The command installs release `v1.0`.
+Review [bootstrap.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/bootstrap.sh) and [install.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/install.sh), connect via SSH as `root` and run the entire block:
 
 ```bash
 bash -c '
@@ -38,67 +32,43 @@ s=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-ti
 '
 ```
 
-1. Enter your domain (`Domain`, without `https://` or a path) and email (`ACME email`).
-2. Select the options. Enter `Y` for yes, `N` for no, or press Enter to accept the default.
-3. Enter `Y` at `Proceed` to start the installation.
-4. If enabling a new firewall, keep the current SSH session open. Open a second SSH connection and confirm `Second SSH session connected` within 3 minutes, only after it succeeds.
-5. Save the proxy link and keep it private. Open it in a WEB Proxy-compatible Telegram client. Check the connection from another network.
+1. Enter your domain (without `https://` or a path) and email address.
+2. Select the options (`Y` for yes, `N` for no, Enter for the default). Confirm `Proceed` with `Y`.
+3. If enabling a new firewall, keep the current SSH session open. Confirm `Second SSH session connected` within 3 minutes only after a second connection succeeds.
+4. Save the proxy link and keep it private. Open it in a Telegram client that supports WEB Proxy.
 
 ## Options
 
-Defaults for a fresh installation:
+- System package updates and automatic security updates.
+- UFW with optional ping blocking.
+- Fail2Ban and SSH hardening.
+- Removal of unused APT packages and package cache cleanup.
 
-| Option | Default |
-| --- | --- |
-| Update system packages | Yes |
-| Configure firewall (UFW) | Yes |
-| Block ping requests | Yes, with UFW |
-| Enable Fail2Ban | Yes |
-| Enable SSH hardening | No |
-| Enable security updates | Yes |
-| Remove unused APT packages and clear the package cache | Yes |
+Fail2Ban requires the Universe repository on Ubuntu. SSH hardening does not change authentication methods. System updates may require a reboot and do not upgrade the proxy or Caddy.
 
-Fail2Ban requires the Universe repository on Ubuntu. SSH hardening limits login attempts and login time and prohibits empty passwords. It does not change the enabled authentication methods.
-
-Cleanup checks the APT removal plan and protects the running kernel and critical packages. Unused build tools and obsolete kernels may be removed. Some unused packages may remain.
-
-The installer does not clear shell history or system logs. System updates may require a manual reboot.
-
-## Configuration
-
-### Landing page
+## Landing page
 
 > [!WARNING]
-> Use your own `index.html`. The bundled page is only an example. Identical landing pages can make servers easier to recognize. A custom page does not guarantee protection from network blocking.
+> Use your own `index.html`. The bundled page is an example. Identical pages make servers easier to recognize. A custom page does not guarantee protection from network blocking.
 
-Use SFTP (for example, WinSCP) to replace `/srv/tproxy-site/index.html` with your own readable, self-contained HTML file. Then run as `root`:
+Replace `/srv/tproxy-site/index.html` via SFTP (e.g. WinSCP) with a readable HTML file without external dependencies. Restart the service as `root`:
 
 ```bash
 systemctl restart tproxy-server.service
 ```
 
-The proxy link stays the same.
-
 ## Recovery
 
-If an interrupted v1.0 installation has saved progress, run as `root`:
+If installation was interrupted and progress was saved, fix the error and run as `root`:
 
 ```bash
 bash -c 's=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/itsplaqlv/tg-web-guard/v1.0/bootstrap.sh) && [[ -n $s ]] && bash -n <<<"$s" && bash -s -- --resume <<<"$s"'
 ```
 
-The domain and secret are retained. Select the options again. Defaults may differ from a fresh installation. Selecting No does not undo changes already made. Damaged or conflicting configurations may require manual repair.
+The domain and secret are retained. Changing options does not undo previous changes.
 
-Diagnostic logs: `/var/log/tg-web-guard/`.
-
-## Components
-
-- Telegram WEB Proxy and MTProxy (pinned revisions).
-- Caddy 2.11.9.
-- Go 1.26.12 (temporary build dependency).
-
-The Caddy and Go archives are verified against pinned checksums. System security updates do not upgrade the proxy binaries or Caddy. Existing proxy installations are not automatically upgraded.
+Logs: `/var/log/tg-web-guard/`.
 
 ## License
 
-The installer is licensed under [MIT](LICENSE). Third-party components and the example page are subject to their own terms of use.
+The installer uses the [MIT](LICENSE) license. Third-party components and the example page have their own terms of use.
