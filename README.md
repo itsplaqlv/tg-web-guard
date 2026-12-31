@@ -2,14 +2,16 @@
 
 **English** · [Русский](README.ru.md)
 
-Automated installation of [Telegram WEB Proxy](https://github.com/telegramdesktop/tproxy-server) with HTTPS and optional server protection.
+Automated installation of [Telegram WEB Proxy](https://github.com/telegramdesktop/tproxy-server) with HTTPS and configurable server protection.
 
-**Version:** [v1.0 · stable](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0) · **Related:** [TG WS Guard](https://github.com/itsplaqlv/tg-ws-guard)
+**Version:** [v1.0 · stable](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0)
+
+Stable releases are published from `main`; development takes place in `dev`.
 
 ## Requirements
 
 - Clean, dedicated VPS running Debian 12+ or Ubuntu 22.04+ (x86_64, systemd).
-- Root access via SSH. Only trusted users should have local access to the server.
+- SSH access as `root`. Only trusted users should have local access to the server.
 - At least 2 GiB free disk space on `/` and 768 MiB on an executable `/var/tmp` or `/tmp`. Recommended: at least 1 GiB RAM plus swap.
 - Domain name and email address for TLS certificates.
 
@@ -19,7 +21,9 @@ Allow your SSH port and TCP ports 80 and 443 in the provider firewall. Keep port
 
 ## Installation
 
-Review [bootstrap.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/bootstrap.sh) and [install.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/install.sh). Connect via SSH as `root` (for example, `ssh root@SERVER_IP`) and run the entire block. Missing basic dependencies are installed before the setup prompts. The command installs the fixed [v1.0 release](https://github.com/itsplaqlv/tg-web-guard/releases/tag/v1.0). The `main` branch contains stable releases; development takes place in `dev`.
+Review [bootstrap.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/bootstrap.sh) and [install.sh](https://github.com/itsplaqlv/tg-web-guard/blob/v1.0/install.sh).
+
+Connect via SSH as `root` (for example, `ssh root@SERVER_IP`) and run the entire block. Missing basic dependencies are installed before the setup prompts. The command installs release `v1.0`.
 
 ```bash
 bash -c '
@@ -38,7 +42,7 @@ s=$(curl -fsSL --proto =https --proto-redir =https --connect-timeout 15 --max-ti
 2. Select the options. Enter `Y` for yes, `N` for no, or press Enter to accept the default.
 3. Enter `Y` at `Proceed` to start the installation.
 4. If enabling a new firewall, keep the current SSH session open. Open a second SSH connection and confirm `Second SSH session connected` within 3 minutes, only after it succeeds.
-5. Save the private proxy link and open it in a WEB Proxy-compatible Telegram client. Check the connection from another network.
+5. Save the proxy link and keep it private. Open it in a WEB Proxy-compatible Telegram client. Check the connection from another network.
 
 ## Options
 
@@ -93,8 +97,8 @@ Diagnostic logs: `/var/log/tg-web-guard/`.
 - Caddy 2.11.9.
 - Go 1.26.12 (temporary build dependency).
 
-Release archives are checksum-checked. System security updates do not upgrade the proxy binaries or Caddy. Existing proxy installations are not automatically upgraded.
+The Caddy and Go archives are verified against pinned checksums. System security updates do not upgrade the proxy binaries or Caddy. Existing proxy installations are not automatically upgraded.
 
 ## License
 
-[MIT](LICENSE) for the installer. Upstream components and the example page retain their respective rights.
+The installer is licensed under [MIT](LICENSE). Third-party components and the example page are subject to their own terms of use.
